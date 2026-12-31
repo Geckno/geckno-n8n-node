@@ -156,6 +156,31 @@ async function upload(context: IExecuteFunctions, field: string): Promise<IDataO
 	return { upload_ref: id, sha256 };
 }
 
+/** Uploads every picture the content names as `{ "upload_ref": "<binary field>" }`, and puts its reference there. */
+async function withPictures<Content>(
+	context: IExecuteFunctions,
+	value: Content,
+	uploaded = new Map<string, IDataObject>(),
+): Promise<Content> {
+	if (typeof value !== 'object' || value === null) return value;
+	if (Array.isArray(value)) {
+		const list = [];
+		for (const entry of value) list.push(await withPictures(context, entry, uploaded));
+		return list as Content;
+	}
+	const { upload_ref: field } = value as IDataObject;
+	if (typeof field === 'string') {
+		const picture = uploaded.get(field) ?? (await upload(context, field));
+		uploaded.set(field, picture);
+		return picture as Content;
+	}
+	const filled: Array<[string, unknown]> = [];
+	for (const [name, part] of Object.entries(value)) {
+		filled.push([name, await withPictures(context, part, uploaded)]);
+	}
+	return Object.fromEntries(filled) as Content;
+}
+
 const FILES: Input[] = ['image', 'document', 'post'];
 
 /** The part of a submission that says where it lands and what it holds. */
@@ -177,11 +202,15 @@ async function contentOf(context: IExecuteFunctions): Promise<IDataObject> {
 			: { mode: 'review_only' }),
 		action_type: action as string,
 	};
-	const words = (kind: string, format: string, written = (text: string) => text) => ({
+	// What goes out or goes away is what is there now. A send says so twice, and a delete has nothing after it.
+	const standing = (now: string | IDataObject): IDataObject =>
+		action === 'send' ? { before: now, after: now } : { before: now };
+	const asItStands = action === 'send' || action === 'delete';
+	const words = (kind: string, format: string, written = (text: string) => text): IDataObject => ({
 		content_kind: kind,
 		format,
-		after: written(parameter('text') as string),
-		...(action === 'update' ? { before: written(parameter('currentText') as string) } : {}),
+		...(asItStands ? {} : { after: written(parameter('text') as string) }),
+		...(action === 'create' ? {} : standing(written(parameter('currentText') as string))),
 	});
 
 	switch (input) {
@@ -213,11 +242,15 @@ async function contentOf(context: IExecuteFunctions): Promise<IDataObject> {
 	Object.assign(content, { content_kind: 'structured', format: parameter('format') });
 	if (job && input === 'fields') {
 		const values = filledIn(parameter('fields') as IDataObject);
-		content.after = shaped(values, await modelOf(context, job));
+		content.after = await withPictures(context, shaped(values, await modelOf(context, job)));
 		return content;
 	}
-	content.after = jsonOf(parameter('content'), 'Content');
-	if (action === 'update') content.before = jsonOf(parameter('currentContent'), 'Current Content');
+	if (action !== 'create') {
+		Object.assign(content, standing(jsonOf(parameter('currentContent'), 'Current Content')));
+	}
+	if (!asItStands) {
+		content.after = await withPictures(context, jsonOf(parameter('content'), 'Content'));
+	}
 	return content;
 }
 
@@ -396,6 +429,13 @@ const FORMAT: INodeProperties = {
 	default: 'markdown',
 };
 
+const PICTURES =
+	'Name a picture as {"upload_ref": "data"}, where data is the input binary field that holds it';
+
+/** The jobs that write something new, and the ones that send or remove what is there. */
+const WRITES = 'create|update';
+const STANDS = 'send|delete';
+
 /** Shown when the step only asks for a review of one of these kinds. */
 const reviewing = (kind: Input[], change?: string): INodeProperties['displayOptions'] => ({
 	show: { afterAccept: ['nextSteps'], kind, ...(change ? { change: [change] } : {}) },
@@ -405,7 +445,7 @@ const reviewing = (kind: Input[], change?: string): INodeProperties['displayOpti
 const publishing = (input: string, action = '\\w+'): INodeProperties['displayOptions'] => ({
 	show: {
 		afterAccept: ['publish'],
-		job: [{ _cnd: { regex: `"action":"${action}","input":"(${input})"` } }],
+		job: [{ _cnd: { regex: `"action":"(${action})","input":"(${input})"` } }],
 	},
 });
 
@@ -552,7 +592,7 @@ export class Geckno implements INodeType {
 				default: { mappingMode: 'defineBelow', value: null },
 				required: true,
 				description:
-					'The fields of your own content. A long text may use Markdown headings, lists, bold and links.',
+					'The fields of your own content. A long text may use Markdown headings, lists, bold and links, and a picture as ![what it shows](data), where data is the input binary field that holds it.',
 				typeOptions: {
 					loadOptionsDependsOn: ['job'],
 					resourceMapper: {
@@ -568,9 +608,10 @@ export class Geckno implements INodeType {
 			},
 			{
 				...CONTENT,
-				displayOptions: publishing('json'),
+				displayOptions: publishing('json', WRITES),
 				description:
 					'The fields to write, by name. The names are in the guide of the platform on <a href="https://docs.geckno.com">docs.geckno.com</a>.',
+				hint: PICTURES,
 			},
 			{
 				...CURRENT_CONTENT,
@@ -579,14 +620,21 @@ export class Geckno implements INodeType {
 					'The same fields as they are now on the platform. Geckno publishes only if they are still like this.',
 			},
 			{
+				...CURRENT_CONTENT,
+				displayOptions: publishing('json', STANDS),
+				description:
+					'What goes out or goes away, with its fields as they are now on the platform. Geckno goes on only if they are still like this.',
+			},
+			{
 				...CONTENT,
 				displayOptions: reviewing(['json']),
 				description: 'The fields a person reviews, one name per field',
+				hint: PICTURES,
 			},
 			{ ...TEXT, displayOptions: reviewing(['text', 'code']) },
-			{ ...TEXT, displayOptions: publishing('text') },
+			{ ...TEXT, displayOptions: publishing('text', WRITES) },
 			{ ...CSV, displayOptions: reviewing(['csv']) },
-			{ ...CSV, displayOptions: publishing('csv') },
+			{ ...CSV, displayOptions: publishing('csv', WRITES) },
 			{ ...CAPTION, displayOptions: reviewing(['post']) },
 			{ ...CAPTION, displayOptions: publishing('post') },
 			{ ...FILE, displayOptions: reviewing(FILES) },
@@ -625,7 +673,7 @@ export class Geckno implements INodeType {
 				displayOptions: reviewing(['text', 'code', 'csv', 'json']),
 			},
 			{ ...CURRENT_TEXT, displayOptions: reviewing(['text', 'code', 'csv'], 'update') },
-			{ ...CURRENT_TEXT, displayOptions: publishing('text|csv', 'update') },
+			{ ...CURRENT_TEXT, displayOptions: publishing('text|csv', `update|${STANDS}`) },
 			{
 				...CURRENT_CONTENT,
 				displayOptions: reviewing(['json'], 'update'),

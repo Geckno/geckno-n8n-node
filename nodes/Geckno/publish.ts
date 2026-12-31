@@ -29,14 +29,19 @@ export interface ModelField {
 	required: boolean;
 	example: unknown;
 	allowed: Array<{ value: string; label: string | null }> | null;
+	/** What a list may hold, in the platform's own words. */
+	members?: string[] | null;
 }
 
 /** Which boxes the content comes from. For a review only, the step itself asks. */
 export type Input = 'text' | 'fields' | 'json' | 'csv' | 'code' | 'image' | 'document' | 'post';
 
+/** What a job does. A send and a delete work on what is there, so they take it as it is now and nothing new. */
+const ACTIONS = ['create', 'update', 'send', 'delete'] as const;
+
 /** What the Job list hands the step. */
 export interface Job {
-	action: 'create' | 'update';
+	action: (typeof ACTIONS)[number];
 	input: Input;
 	connector: string;
 	/** The kind of content, as the address part that names it. Only with `fields`. */
@@ -53,11 +58,11 @@ const INPUTS: Array<[kind: string, input: Input, label: string]> = [
 	['post', 'post', 'text with a picture'],
 ];
 
-/** The jobs this step can do: one that makes or changes something. A send or a delete has no place here yet. */
 export function jobsOf(targets: Target[]): INodePropertyOptions[] {
 	return targets.flatMap((entry) => {
-		const { action, target, content_kinds: kinds = [], described_by: part } = entry;
-		if (!target || (action !== 'create' && action !== 'update')) return [];
+		const { target, content_kinds: kinds = [], described_by: part } = entry;
+		const action = ACTIONS.find((known) => known === entry.action);
+		if (!target || !action) return [];
 		const name = `${entry.name}${entry.environment ? ` (${entry.environment})` : ''}: ${entry.capability}`;
 		const settings = Object.entries(entry.settings ?? {}).map(([key, value]) => `${key}: ${value}`);
 		const option = (label: string, input: Job['input'], model?: Job['model']) => {
@@ -117,13 +122,13 @@ export function addressFields(targets: Target[], job: Job): ResourceMapperField[
 
 /** What to write: the fields of the kind of content the job names. */
 export function contentFields(model: ModelField[]): ResourceMapperField[] {
-	return model.map(({ name, title, required, example, allowed }) => {
+	return model.map(({ name, title, type, required, example, allowed }) => {
 		const simple = typeof example === 'boolean' || typeof example === 'number';
 		const choices = allowed && !Array.isArray(example) ? allowed : [];
 		return {
 			...shown,
 			id: name,
-			displayName: title && title !== name ? `${title} (${name})` : name,
+			displayName: `${title && title !== name ? `${title} (${name})` : name}${type === 'image' ? ': Input Binary Field' : ''}`,
 			required,
 			removed: !required,
 			type:
@@ -188,8 +193,9 @@ function shape(value: unknown, field: ModelField | undefined): unknown {
 		}
 	}
 	if (Array.isArray(example) && isObject(example[0]) && example[0]._type === 'block') {
-		return blocksOf(typed);
+		return blocksOf(typed, field.members?.includes('image'));
 	}
+	if (field.type === 'image') return pictureOf(typed);
 	if (isObject(example)) {
 		// A web address name, for one, is `{ _type: 'slug', current: '...' }`: one text in a wrapper.
 		const { _type, ...parts } = example;
@@ -206,12 +212,15 @@ function isObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null;
 }
 
-/** Plain text or simple Markdown as Portable Text: headings, lists, paragraphs, bold and links. */
-export function blocksOf(text: string): IDataObject[] {
+/** A picture in a Sanity document. The upload fills in the reference, see `withPictures`. */
+const pictureOf = (field: string) => ({ _type: 'image', asset: { upload_ref: field.trim() } });
+
+/** Plain text or simple Markdown as Portable Text: headings, lists, paragraphs, bold and links, and pictures where they may stand. */
+export function blocksOf(text: string, pictures = false): IDataObject[] {
 	const lines = text
 		.replace(/\r\n?/g, '\n')
-		// A heading or a list item stands on its own, whether or not an empty line sets it apart.
-		.replace(/^(#{1,6} .*|\s*(?:[-*]|\d+\.) .*)$/gm, '\n$1\n')
+		// A heading, a list item or a picture stands on its own, whether or not an empty line sets it apart.
+		.replace(/^(#{1,6} .*|\s*(?:[-*]|\d+\.) .*|!\[[^\]]*\]\([\w.-]+\) *)$/gm, '\n$1\n')
 		.split(/\n\s*\n/)
 		.map((part) => part.replace(/^\n+|\s+$/g, ''))
 		.filter((part) => part.trim() !== '');
@@ -219,6 +228,9 @@ export function blocksOf(text: string): IDataObject[] {
 		const [, hashes, heading] = /^(#{1,6}) (.*)$/.exec(part) ?? [];
 		const [, indent, bullet, item] = /^(\s*)([-*]|\d+\.) (.*)$/.exec(part) ?? [];
 		const key = `b${index}`;
+		// The name of a binary field, and not a web address: nobody downloads that one.
+		const [, alt, file] = (pictures && /^!\[([^\]]*)\]\(([\w.-]+)\)$/.exec(part)) || [];
+		if (file) return { ...pictureOf(file), _key: key, ...(alt ? { alt } : {}) };
 		return {
 			_type: 'block',
 			_key: key,

@@ -430,6 +430,15 @@ const TARGETS = [
 		content_models: [],
 	},
 	{ capability: 'a.send', name: 'A', action: 'send', content_kinds: ['structured'], target: {} },
+	{
+		capability: 'a.delete',
+		name: 'A',
+		action: 'delete',
+		content_kinds: ['structured'],
+		target: {},
+		settings: { delete_as: 'unpublish' },
+	},
+	{ capability: 'a.plan', name: 'A', action: 'schedule', content_kinds: ['text'], target: {} },
 	{ capability: 'a.image.add', name: 'A', action: 'create', content_kinds: ['image'], target: {} },
 	{
 		capability: 'facebook.post.create',
@@ -455,6 +464,7 @@ const MODEL = [
 		type: 'array',
 		required: true,
 		example: [{ _type: 'block', _key: 'x', children: [] }],
+		members: ['block', 'image'],
 		allowed: null,
 	},
 	{ name: 'featured', type: 'boolean', required: false, example: true, allowed: null },
@@ -471,7 +481,7 @@ const MODEL = [
 	{ name: 'picture', type: 'image', required: false, example: null, allowed: null },
 ];
 
-test('the job list holds what makes or changes something, and says where it goes', () => {
+test('the job list holds what this step can do, and says where it goes', () => {
 	const jobs = jobsOf(TARGETS);
 	assert.deepEqual(
 		jobs.map(({ name, value, description }) => [name, JSON.parse(value).input, description]),
@@ -479,6 +489,8 @@ test('the job list holds what makes or changes something, and says where it goes
 			['Acme site: sanity.document.create, post', 'fields', 'publish_as: draft'],
 			['Acme site (test): sanity.document.patch', 'text', undefined],
 			['Blog: wordpress.post.update', 'json', undefined],
+			['A: a.send', 'json', undefined],
+			['A: a.delete', 'json', 'delete_as: unpublish'],
 			['A: a.image.add', 'image', undefined],
 			['Page: facebook.post.create, text', 'text', undefined],
 			['Page: facebook.post.create, text with a picture', 'post', undefined],
@@ -510,7 +522,7 @@ test("the boxes follow the customer's own fields", () => {
 			['tags', 'string', true],
 			['price', 'number', true],
 			['summary', 'string', true],
-			['picture', 'string', true],
+			['picture: Input Binary Field', 'string', true],
 		],
 	);
 	assert.deepEqual(filledIn({ value: { a: '', b: null, c: false, d: 0 } }), { c: false, d: 0 });
@@ -529,7 +541,6 @@ test('a typed text takes the shape the platform keeps', () => {
 	});
 	assert.throws(() => shaped({ price: 'five' }, MODEL), /price takes a number/);
 	assert.throws(() => shaped({ featured: 'yes' }, MODEL), /featured takes true or false/);
-	assert.throws(() => shaped({ picture: 'https://a.test/x.png' }, MODEL), /picture takes JSON/);
 
 	const blocks = blocksOf(
 		'# Head\nFirst **bold** and [here](https://a.test/x).\nSame part\n\n- one\n- two\n1. three',
@@ -611,6 +622,72 @@ test('publishing sends the job, the place and the content, and never review only
 		await assert.rejects(stopped.run(), message);
 		assert.equal(stopped.sent.length, 0);
 	}
+});
+
+test('a send says what is there as before and after, and a delete only as before', async () => {
+	const jobs = jobsOf(TARGETS).map(({ value }) => value);
+	const now = { title: 'Offer 12' };
+	for (const [action, after] of [
+		['send', now],
+		['delete', undefined],
+	]) {
+		const { run, sent } = step({
+			parameters: {
+				afterAccept: 'publish',
+				job: jobs.find((job) => jobOf(job).action === action),
+				currentContent: JSON.stringify(now),
+			},
+		});
+		await run();
+		const [{ body }] = sent;
+		assert.deepEqual([body.action_type, body.before, body.after], [action, now, after]);
+	}
+});
+
+test('pictures inside the content are uploaded once each and named where they stood', async () => {
+	const files = { front: PNG, 'back.1': { ...PNG, bytes: Buffer.from('other') } };
+	const content = {
+		caption: 'Hi',
+		images: [{ upload_ref: 'front' }, { upload_ref: 'back.1' }, { upload_ref: 'front' }],
+		alt_texts: ['', null, 'x'],
+	};
+	const album = step({ files, parameters: { kind: 'json', content } });
+	await album.run();
+	assert.equal(album.sent.length, 5);
+	const { after } = album.sent.at(-1).body;
+	assert.deepEqual([after.caption, after.alt_texts], ['Hi', ['', null, 'x']]);
+	assert.deepEqual(
+		after.images.map(({ sha256 }) => sha256),
+		[PNG.bytes, Buffer.from('other'), PNG.bytes].map(hashOf),
+	);
+
+	const lost = step({ files: {}, parameters: { kind: 'json', content } });
+	await assert.rejects(lost.run(), /no file in front/);
+	assert.equal(lost.sent.length, 0);
+
+	const document = step({
+		files,
+		model: MODEL,
+		parameters: {
+			afterAccept: 'publish',
+			job: jobsOf(TARGETS)[0].value,
+			address: { value: { document_id: 'post-9' } },
+			fields: { value: { picture: 'front', body: 'One\n![The back](back.1)\nTwo' } },
+		},
+	});
+	await document.run();
+	const { picture, body } = document.sent.at(-1).body.after;
+	assert.equal(picture._type, 'image');
+	assert.equal(picture.asset.sha256, hashOf(PNG.bytes));
+	assert.deepEqual(
+		body.map((block) => block._type),
+		['block', 'image', 'block'],
+	);
+	assert.deepEqual([body[1].alt, body[1]._key], ['The back', 'b1']);
+	assert.equal(body[1].asset.sha256, hashOf(Buffer.from('other')));
+	// A web address is not a file here, and a list without pictures takes none.
+	assert.equal(blocksOf('![x](https://a.test/x.png)', true)[0]._type, 'block');
+	assert.equal(blocksOf('![x](front)')[0]._type, 'block');
 });
 
 test('a publish that failed leaves through the fourth output', async () => {

@@ -21,10 +21,11 @@ Each output carries your own data, with the answer beside it under `geckno`:
 | `comment`    | What the reviewer wrote                                        |
 | `reasons`    | The reject reasons the reviewer picked                         |
 | `points`     | What the reviewer said about particular words, with the words  |
+| `decided_by` | Who made it, by the name Geckno shows                          |
 | `decided_at` | When the last decision was made                                |
 | `item_id`    | The item in Geckno                                             |
 
-If Geckno publishes, `publish` says how that went, with a `code` when it failed.
+If Geckno publishes, `publish` says how that went: a `url` when the platform gave the address of what is live, and a `code` when it failed.
 
 Files that came in with the item go along too, so a step after Accepted can use the picture somebody looked at.
 
@@ -94,15 +95,23 @@ The rest is optional:
 
 ### Let Geckno publish it
 
-Choose "Geckno Publishes It" and pick a **Job**. The list comes from the platforms you connected in Geckno, and holds the jobs that make or change something. A job that takes a text or a picture is in the list once for each. A line like `publish_as: draft` under a job is how it is set up there.
+Choose "Geckno Publishes It" and pick a **Job**. The list comes from the platforms you connected in Geckno. A job that takes a text or a picture is in the list once for each. A line like `publish_as: draft` under a job is how it is set up there.
 
 - **Where** asks for what the platform needs to find the place, such as the ID of a page.
 - **The content** is one text, or the fields of your own content when Geckno has read them. A field that holds rich text takes Markdown: headings, lists, bold and links. For other jobs you give the fields as JSON, with the names from the platform's guide on [docs.geckno.com](https://docs.geckno.com).
 - **A job that changes something** also asks for the content as it is now. Geckno checks it again right before publishing, and writes nothing if somebody changed it.
+- **A job that sends, publishes or removes what is there**, such as a draft quote, asks only for the content as it is now. The reviewer sees that, and Geckno goes on only if it is still the same. If Geckno names a field the platform sets by itself, such as an ID, leave that one out. A mail that was sent cannot be called back.
 
 If a publish failed, the workflow has gone on at Publish Failed. Somebody can still publish the item in Geckno after that, and this workflow does not hear about it. With the code `outcome_unknown` or `worker_lost` the change may be live, so look before you send it again.
 
-Jobs that send or delete something are not in the list yet. A post with several pictures and pictures inside a document are not either: for those, only the words can be sent.
+### More than one picture
+
+A picture can stand anywhere in the content. Name it by the field that holds the file, and the step uploads it:
+
+- In **fields as JSON**, write `{ "upload_ref": "front" }` where the picture goes. A post with several pictures is `{ "caption": "Our week", "images": [{ "upload_ref": "front" }, { "upload_ref": "back" }] }`, for the jobs that take one, such as `instagram.carousel.create`.
+- In **the fields of your own content**, a picture field takes the name of the field that holds the file. In a long text, put `![What it shows](front)` on a line of its own.
+
+One item holds at most 20 pictures. The step uploads them itself, so it does not take a web address: download the file in an earlier step.
 
 ### Examples
 
