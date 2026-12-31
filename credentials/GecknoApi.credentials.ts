@@ -56,6 +56,9 @@ export class GecknoApi implements ICredentialType {
 		options: IHttpRequestOptions,
 	): Promise<IHttpRequestOptions> => {
 		const base = String(credentials.baseUrl).trim().replace(/\/+$/, '');
+		if (!/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(base)) {
+			throw new Error('The address of Geckno must start with https://');
+		}
 		const timestamp = Math.floor(Date.now() / 1000);
 		// After a 401 n8n signs the same options once more, so the path is read back from a full address too.
 		const path = options.url.slice(options.url.search(/\/webhook[/-]v1\//)).replace('-v1', '/v1');

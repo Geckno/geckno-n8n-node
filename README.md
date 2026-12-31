@@ -28,6 +28,7 @@ Files that came in with the item are not passed on. Read them from the earlier s
 ## What you need
 
 - A Geckno workspace.
+- n8n 2.39.0 or newer. An older n8n drops a reject without a word, so the node refuses to send from one.
 - An n8n that Geckno can reach over public https. n8n Cloud is. If you host n8n yourself, set `WEBHOOK_URL` to its public address. An n8n on your own laptop cannot be called back, and the node says so before it sends anything.
 
 ## Install
@@ -75,11 +76,11 @@ Two workflows to import, in [`examples`](examples):
 
 ## Good to know
 
-- **One item per run.** With more, the node stops before it sends anything. Put the step in a workflow of its own and call it with "Execute Sub-workflow", set to run once for each item. Then every item waits for its own answer.
+- **One item per run.** With more, the node stops before it sends anything. Put the step and every step after it in a workflow of its own. Call that with "Execute Sub-workflow", set to run once for each item, with "Wait for Sub-Workflow Completion" off. The steps after the review belong inside, because a workflow that waits for its sub-workflows goes on at the first answer and drops the rest.
 - **The answer can take about half a minute** to reach n8n after somebody decided.
 - **If Geckno cannot reach your n8n, it tries again for about seven hours.** After that nothing wakes the workflow. Look the item up in Geckno and start the workflow again.
 - **A text Geckno does not take stops the step,** with the reason in Geckno's own words. With "On Error" set to Continue, it goes on at No Decision with the reason under `error`, never at Accepted.
-- **Retry On Fail is safe.** The same step in the same run never makes a second item.
+- **Retry On Fail is safe.** The same step in the same run never makes a second item. It does nothing while "On Error" is set to Continue: n8n then sees no error to retry.
 - **The same text twice on one thread is refused** while the first is still open or was just rejected.
 - **A newer attempt replaces an older one.** If another workflow sends to the same thread key, the older run keeps waiting.
 - **A disabled Geckno step lets everything through at Accepted.** That is how n8n treats every disabled step, so disconnect it instead.

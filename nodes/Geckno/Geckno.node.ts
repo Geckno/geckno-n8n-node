@@ -9,6 +9,7 @@ import type {
 	IWebhookFunctions,
 	IWebhookResponseData,
 } from 'n8n-workflow';
+import * as n8nWorkflow from 'n8n-workflow';
 import { NodeConnectionTypes, NodeOperationError, WAIT_INDEFINITELY } from 'n8n-workflow';
 import { idempotencyKeyOf, outputOf, OUTPUTS, refusalOf } from './review';
 
@@ -39,11 +40,18 @@ async function ask(
 /** Hands the text in and returns once Geckno holds it. Throws when it does not. */
 async function submit(context: IExecuteFunctions): Promise<void> {
 	const node = context.getNode();
+	// n8n 2.39.0 is the first to pass on every output of a woken step, and the first with this export.
+	if (!('checkNodesApiVersion' in n8nWorkflow)) {
+		throw new NodeOperationError(node, 'Geckno needs n8n 2.39.0 or newer', {
+			description:
+				'Nothing was sent. An older n8n goes on only after an accept, and drops a reject without a word.',
+		});
+	}
 	const items = context.getInputData();
 	if (items.length !== 1) {
 		throw new NodeOperationError(node, `Geckno got ${items.length} items and takes one per run`, {
 			description:
-				'Nothing was sent. Put this step in a workflow of its own and call it with "Execute Sub-workflow", set to run once for each item. Then every item waits for its own answer.',
+				'Nothing was sent. Put this step and every step after it in a workflow of its own. Call that with "Execute Sub-workflow", set to run once for each item, with "Wait for Sub-Workflow Completion" off.',
 		});
 	}
 

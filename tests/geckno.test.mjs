@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import credentialModule from '../dist/credentials/GecknoApi.credentials.js';
 import nodeModule from '../dist/nodes/Geckno/Geckno.node.js';
@@ -45,6 +46,21 @@ test('a read signs its published path, wherever it is served and also when n8n s
 				sign(credentials.keySecret, timestamp, path),
 			);
 		}
+	}
+});
+
+test('a request goes over https only, except to this machine', async () => {
+	const { authenticate } = new GecknoApi();
+	const to = (baseUrl) => authenticate({ ...credentials, baseUrl }, { url: '/webhook/v1/targets' });
+	await to('http://localhost:54321/functions/v1');
+	await to('http://127.0.0.1');
+	for (const baseUrl of [
+		'http://api.geckno.com',
+		'http://localhost.evil.test',
+		'http://localhost:1@evil.test',
+		'api.geckno.com',
+	]) {
+		await assert.rejects(to(baseUrl), /must start with https/);
 	}
 });
 
@@ -138,7 +154,7 @@ function step({
 			},
 		},
 	};
-	return { run: () => Geckno.prototype.execute.call(context), sent, waits };
+	return { run: (type = Geckno) => type.prototype.execute.call(context), sent, waits };
 }
 
 test('it sends one text for review only, with its own key in the address, and pauses', async () => {
@@ -188,6 +204,24 @@ test('two items, or an n8n Geckno cannot reach, stop before anything is sent', a
 		await assert.rejects(run(), message);
 		assert.deepEqual([sent.length, waits.length], [0, 0]);
 	}
+});
+
+test('an n8n that would drop a reject sends nothing', async () => {
+	const require = createRequire(import.meta.url);
+	const file = require.resolve('../dist/nodes/Geckno/Geckno.node.js');
+	const n8n = require.cache[require.resolve('n8n-workflow')];
+	const { exports } = n8n;
+	const { checkNodesApiVersion, ...older } = exports;
+	assert.ok(checkNodesApiVersion);
+	n8n.exports = older;
+	delete require.cache[file];
+	const { run, sent, waits } = step();
+	try {
+		await assert.rejects(run(require(file).Geckno), /needs n8n 2\.39\.0/);
+	} finally {
+		n8n.exports = exports;
+	}
+	assert.deepEqual([sent.length, waits.length], [0, 0]);
 });
 
 test('what Geckno did not take stops the run, and never leaves through Accepted', async () => {
