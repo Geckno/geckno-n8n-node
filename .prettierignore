@@ -1,0 +1,4 @@
+dist
+package-lock.json
+# Signed byte for byte.
+tests/contract-example.json

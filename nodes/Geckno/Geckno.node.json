@@ -1,0 +1,10 @@
+{
+	"node": "@geckno/n8n-nodes-geckno.geckno",
+	"nodeVersion": "1.0",
+	"codexVersion": "1.0",
+	"categories": ["Communication", "Marketing & Content"],
+	"resources": {
+		"credentialDocumentation": [{ "url": "https://github.com/Geckno/geckno-n8n-node#sign-in" }],
+		"primaryDocumentation": [{ "url": "https://github.com/Geckno/geckno-n8n-node#readme" }]
+	}
+}

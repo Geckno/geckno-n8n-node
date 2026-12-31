@@ -1,0 +1,132 @@
+{
+	"name": "Geckno: a person checks a text",
+	"nodes": [
+		{
+			"id": "start",
+			"name": "Start",
+			"type": "n8n-nodes-base.manualTrigger",
+			"typeVersion": 1,
+			"position": [0, 0],
+			"parameters": {}
+		},
+		{
+			"id": "text",
+			"name": "Your Text",
+			"type": "n8n-nodes-base.set",
+			"typeVersion": 3.4,
+			"position": [220, 0],
+			"parameters": {
+				"assignments": {
+					"assignments": [
+						{
+							"id": "title",
+							"name": "title",
+							"value": "Summer sale",
+							"type": "string"
+						},
+						{
+							"id": "text",
+							"name": "text",
+							"value": "# Summer sale\n\nEverything is 20% off this week.",
+							"type": "string"
+						}
+					]
+				},
+				"options": {}
+			}
+		},
+		{
+			"id": "geckno",
+			"name": "Geckno",
+			"type": "@geckno/n8n-nodes-geckno.geckno",
+			"typeVersion": 1,
+			"position": [440, 0],
+			"parameters": {
+				"text": "={{ $json.text }}",
+				"contentType": "blog",
+				"aiVendor": "Anthropic",
+				"aiModel": "Claude Opus 5",
+				"options": {
+					"title": "={{ $json.title }}",
+					"timeLimit": 48
+				}
+			}
+		},
+		{
+			"id": "yes",
+			"name": "Publish It Here",
+			"type": "n8n-nodes-base.noOp",
+			"typeVersion": 1,
+			"position": [700, -160],
+			"parameters": {}
+		},
+		{
+			"id": "no",
+			"name": "Tell Somebody Why",
+			"type": "n8n-nodes-base.noOp",
+			"typeVersion": 1,
+			"position": [700, 0],
+			"parameters": {}
+		},
+		{
+			"id": "none",
+			"name": "Nobody Decided",
+			"type": "n8n-nodes-base.noOp",
+			"typeVersion": 1,
+			"position": [700, 160],
+			"parameters": {}
+		}
+	],
+	"connections": {
+		"Start": {
+			"main": [
+				[
+					{
+						"node": "Your Text",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		},
+		"Your Text": {
+			"main": [
+				[
+					{
+						"node": "Geckno",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		},
+		"Geckno": {
+			"main": [
+				[
+					{
+						"node": "Publish It Here",
+						"type": "main",
+						"index": 0
+					}
+				],
+				[
+					{
+						"node": "Tell Somebody Why",
+						"type": "main",
+						"index": 0
+					}
+				],
+				[
+					{
+						"node": "Nobody Decided",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		}
+	},
+	"settings": {
+		"executionOrder": "v1"
+	}
+}

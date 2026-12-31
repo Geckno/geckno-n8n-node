@@ -1,0 +1,161 @@
+{
+	"name": "Geckno: the AI rewrites after a reject",
+	"nodes": [
+		{
+			"id": "start",
+			"name": "Start",
+			"type": "n8n-nodes-base.manualTrigger",
+			"typeVersion": 1,
+			"position": [0, 0],
+			"parameters": {}
+		},
+		{
+			"id": "topic",
+			"name": "Topic",
+			"type": "n8n-nodes-base.set",
+			"typeVersion": 3.4,
+			"position": [200, 0],
+			"parameters": {
+				"assignments": {
+					"assignments": [
+						{
+							"id": "topic",
+							"name": "topic",
+							"value": "how to keep a gecko happy in winter",
+							"type": "string"
+						}
+					]
+				},
+				"options": {}
+			}
+		},
+		{
+			"id": "write",
+			"name": "Write the Text",
+			"type": "@n8n/n8n-nodes-langchain.chainLlm",
+			"typeVersion": 1.7,
+			"position": [420, 0],
+			"parameters": {
+				"promptType": "define",
+				"text": "=Write a short blog post in Markdown about: {{ $('Topic').first().json.topic }}\n{{ $json.geckno ? 'A reviewer rejected your previous text. Write a better one.\\nPrevious text:\\n' + $json.text + '\\nComment: ' + ($json.geckno.comment || 'none') + '\\nReasons: ' + JSON.stringify($json.geckno.reasons || []) + '\\nPoints on the words: ' + JSON.stringify($json.geckno.points || []) : '' }}"
+			}
+		},
+		{
+			"id": "model",
+			"name": "AI Model",
+			"type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+			"typeVersion": 1.3,
+			"position": [420, 220],
+			"parameters": {
+				"options": {}
+			}
+		},
+		{
+			"id": "geckno",
+			"name": "Geckno",
+			"type": "@geckno/n8n-nodes-geckno.geckno",
+			"typeVersion": 1,
+			"position": [760, 0],
+			"parameters": {
+				"text": "={{ $json.text }}",
+				"contentType": "blog",
+				"aiVendor": "Anthropic",
+				"aiModel": "Claude",
+				"options": {
+					"title": "={{ $('Topic').first().json.topic }}",
+					"threadKey": "=n8n-{{ $execution.id }}"
+				}
+			}
+		},
+		{
+			"id": "yes",
+			"name": "Publish It Here",
+			"type": "n8n-nodes-base.noOp",
+			"typeVersion": 1,
+			"position": [1020, -120],
+			"parameters": {}
+		},
+		{
+			"id": "none",
+			"name": "Nobody Decided",
+			"type": "n8n-nodes-base.noOp",
+			"typeVersion": 1,
+			"position": [1020, 160],
+			"parameters": {}
+		}
+	],
+	"connections": {
+		"Start": {
+			"main": [
+				[
+					{
+						"node": "Topic",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		},
+		"Topic": {
+			"main": [
+				[
+					{
+						"node": "Write the Text",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		},
+		"Write the Text": {
+			"main": [
+				[
+					{
+						"node": "Geckno",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		},
+		"AI Model": {
+			"ai_languageModel": [
+				[
+					{
+						"node": "Write the Text",
+						"type": "ai_languageModel",
+						"index": 0
+					}
+				]
+			]
+		},
+		"Geckno": {
+			"main": [
+				[
+					{
+						"node": "Publish It Here",
+						"type": "main",
+						"index": 0
+					}
+				],
+				[
+					{
+						"node": "Write the Text",
+						"type": "main",
+						"index": 0
+					}
+				],
+				[
+					{
+						"node": "Nobody Decided",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		}
+	},
+	"settings": {
+		"executionOrder": "v1"
+	}
+}
