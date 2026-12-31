@@ -24,6 +24,7 @@ Each output carries your own data, with the answer beside it under `geckno`:
 | `decided_by` | Who made it, by the name Geckno shows                          |
 | `decided_at` | When the last decision was made                                |
 | `item_id`    | The item in Geckno                                             |
+| `review_url` | The item's page in Geckno, for a person who can log in         |
 
 If Geckno publishes, `publish` says how that went: a `url` when the platform gave the address of what is live, and a `code` when it failed.
 
@@ -126,6 +127,7 @@ Two workflows to import, in [`examples`](examples):
 - **Many files at once go slower.** A Geckno key may send ten requests at once and sixty an hour, unless Geckno raised that. A text is one request, a picture or file three, and a preview two more. The step waits for room, for about ten minutes, and then stops with the reason.
 - **The answer can take about half a minute** to reach n8n after somebody decided.
 - **If Geckno cannot reach your n8n, it tries again for about seven hours.** After that nothing wakes the workflow. Look the item up in Geckno and start the workflow again.
+- **After Publish Failed, send somebody the `review_url`.** It opens the item in Geckno, where they can see why and publish it again.
 - **Work Geckno does not take stops the step,** with the reason in Geckno's own words. With "On Error" set to Continue, it goes on at No Decision with the reason under `error`, never at Accepted.
 - **"Always Output Data" has to be off.** With it on, n8n starts the steps after Accepted on a reject too, so the step refuses to send.
 - **Retry On Fail is safe.** The same step in the same run never makes a second item. It does nothing while "On Error" is set to Continue: n8n then sees no error to retry.
@@ -149,6 +151,17 @@ npm test
 ```
 
 `tests/contract-example.json` is the example from Geckno's own contract. A test signs it again and compares, so this copy of the signature cannot drift.
+
+## Release
+
+A version goes to npm from GitHub Actions, never from a laptop. Nothing goes out while `package.json` says `"private": true`.
+
+1. In this repository, make an environment called `npm` and add yourself as a required reviewer.
+2. For the first version only: make a granular npm token that may publish for the `@geckno` scope, and store it in that environment as `NPM_TOKEN`.
+3. On `main`, take out `"private": true`, and "Not on npm yet" above.
+4. Push a tag that is exactly the version, such as `0.1.0`, and approve the run.
+5. After the first version: on npmjs.com, add this repository and `publish.yml`, with the environment `npm`, as the package's trusted publisher. Then delete the token in both places, and publish the next version within two days, or npm drops that setting.
+6. Run `npx @n8n/scan-community-package @geckno/n8n-nodes-geckno`, and then submit the node to n8n.
 
 ## License
 

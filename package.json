@@ -22,7 +22,8 @@
 		"dev": "n8n-node dev",
 		"lint": "n8n-node lint && prettier --check .",
 		"format": "prettier --write .",
-		"test": "npm run build && node --test tests/*.test.mjs"
+		"test": "npm run build && node --test tests/*.test.mjs",
+		"prepublishOnly": "n8n-node prerelease"
 	},
 	"files": [
 		"dist",
