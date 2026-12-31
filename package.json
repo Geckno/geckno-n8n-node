@@ -32,7 +32,8 @@
 		"n8nNodesApiVersion": 1,
 		"strict": true,
 		"credentials": [
-			"dist/credentials/GecknoApi.credentials.js"
+			"dist/credentials/GecknoApi.credentials.js",
+			"dist/credentials/GecknoOAuth2Api.credentials.js"
 		],
 		"nodes": [
 			"dist/nodes/Geckno/Geckno.node.js"

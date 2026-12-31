@@ -13,6 +13,38 @@ export function sign(secret: string, timestamp: number, message: string): string
 	return `v1=${createHmac('sha256', secret).update(`${timestamp}.${message}`).digest('hex')}`;
 }
 
+/** A signed request. `url` is the published path, `/webhook/v1/...`, and that is what a GET signs. */
+export async function signed(
+	credentials: ICredentialDataDecryptedObject,
+	options: IHttpRequestOptions,
+): Promise<IHttpRequestOptions> {
+	const base = String(credentials.baseUrl).trim().replace(/\/+$/, '');
+	if (!/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(base)) {
+		throw new Error('The address of Geckno must start with https://');
+	}
+	const timestamp = Math.floor(Date.now() / 1000);
+	// After a 401 n8n signs the same options once more, so the path is read back from a full address too.
+	const path = options.url
+		.slice(options.url.search(/\/webhook[/-]v1\//))
+		.replace(/^\/webhook-v1/, '/webhook/v1');
+	// Supabase serves the same door under its own function name.
+	const served = base.endsWith('/functions/v1')
+		? path.replace(/^\/webhook\/v1/, '/webhook-v1')
+		: path;
+	const message = typeof options.body === 'string' ? options.body : path;
+	return {
+		...options,
+		baseURL: undefined,
+		url: base + served,
+		headers: {
+			...options.headers,
+			'X-Geckno-Key': String(credentials.keyId).trim(),
+			'X-Geckno-Timestamp': String(timestamp),
+			'X-Geckno-Signature': sign(String(credentials.keySecret).trim(), timestamp, message),
+		},
+	};
+}
+
 export class GecknoApi implements ICredentialType {
 	name = 'gecknoApi';
 
@@ -50,33 +82,7 @@ export class GecknoApi implements ICredentialType {
 		},
 	];
 
-	/** Signs a request. `url` is the published path, `/webhook/v1/...`, and that is what a GET signs. */
-	authenticate = async (
-		credentials: ICredentialDataDecryptedObject,
-		options: IHttpRequestOptions,
-	): Promise<IHttpRequestOptions> => {
-		const base = String(credentials.baseUrl).trim().replace(/\/+$/, '');
-		if (!/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(base)) {
-			throw new Error('The address of Geckno must start with https://');
-		}
-		const timestamp = Math.floor(Date.now() / 1000);
-		// After a 401 n8n signs the same options once more, so the path is read back from a full address too.
-		const path = options.url.slice(options.url.search(/\/webhook[/-]v1\//)).replace('-v1', '/v1');
-		// Supabase serves the same door under its own function name.
-		const served = base.endsWith('/functions/v1') ? path.replace('/v1', '-v1') : path;
-		const message = typeof options.body === 'string' ? options.body : path;
-		return {
-			...options,
-			baseURL: undefined,
-			url: base + served,
-			headers: {
-				...options.headers,
-				'X-Geckno-Key': String(credentials.keyId).trim(),
-				'X-Geckno-Timestamp': String(timestamp),
-				'X-Geckno-Signature': sign(String(credentials.keySecret).trim(), timestamp, message),
-			},
-		};
-	};
+	authenticate = signed;
 
 	test: ICredentialTestRequest = {
 		request: { url: '/webhook/v1/targets' },

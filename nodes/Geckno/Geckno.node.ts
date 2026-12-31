@@ -3,14 +3,37 @@ import type {
 	IDataObject,
 	IExecuteFunctions,
 	IHttpRequestMethods,
+	IHttpRequestOptions,
+	ILoadOptionsFunctions,
 	INodeExecutionData,
+	INodeProperties,
+	INodePropertyOptions,
 	INodeType,
 	INodeTypeDescription,
 	IWebhookFunctions,
 	IWebhookResponseData,
+	ResourceMapperFields,
 } from 'n8n-workflow';
 import * as n8nWorkflow from 'n8n-workflow';
-import { NodeConnectionTypes, NodeOperationError, WAIT_INDEFINITELY } from 'n8n-workflow';
+import {
+	NodeConnectionTypes,
+	NodeOperationError,
+	UserError,
+	WAIT_INDEFINITELY,
+} from 'n8n-workflow';
+import { signed } from '../../credentials/GecknoApi.credentials';
+import {
+	addressFields,
+	addressOf,
+	contentFields,
+	filledIn,
+	type Job,
+	jobOf,
+	jobsOf,
+	type ModelField,
+	shaped,
+	type Target,
+} from './publish';
 import { idempotencyKeyOf, outputOf, OUTPUTS, refusalOf } from './review';
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -20,13 +43,15 @@ interface Answer {
 	body: IDataObject;
 }
 
+type Context = IExecuteFunctions | IWebhookFunctions | ILoadOptionsFunctions;
+
 async function ask(
-	context: IExecuteFunctions | IWebhookFunctions,
+	context: Context,
 	method: IHttpRequestMethods,
 	url: string,
 	body?: string,
 ): Promise<Answer> {
-	return (await context.helpers.httpRequestWithAuthentication.call(context, 'gecknoApi', {
+	const options: IHttpRequestOptions = {
 		method,
 		url,
 		body,
@@ -34,7 +59,100 @@ async function ask(
 		returnFullResponse: true,
 		ignoreHttpStatusErrors: true,
 		timeout: 30_000,
-	})) as Answer;
+	};
+	if (context.getNode().parameters.authentication === 'apiKey') {
+		return (await context.helpers.httpRequestWithAuthentication.call(
+			context,
+			'gecknoApi',
+			options,
+		)) as Answer;
+	}
+	const { baseUrl, oauthTokenData } = await context.getCredentials('gecknoOAuth2Api');
+	const token = String((oauthTokenData as IDataObject | undefined)?.access_token ?? '');
+	const [keyId, keySecret] = token.split('.');
+	if (!keySecret) {
+		throw new NodeOperationError(context.getNode(), 'This Geckno login is not connected yet', {
+			description: 'Open the credential and press Connect.',
+		});
+	}
+	// n8n's own OAuth2 helper would send the token along. The secret in it only signs.
+	return (await context.helpers.httpRequest(
+		await signed({ baseUrl, keyId, keySecret }, options),
+	)) as Answer;
+}
+
+/** A signed read, or Geckno's own words on why not. */
+async function read(context: Context, path: string): Promise<IDataObject> {
+	// Two reads signed in the same second are one request to Geckno, so every read is its own.
+	const url = `${path}${path.includes('?') ? '&' : '?'}read=${randomUUID()}`;
+	const { statusCode, body } = await ask(context, 'GET', url);
+	if (statusCode !== 200) {
+		throw new NodeOperationError(context.getNode(), refusalOf(statusCode, body));
+	}
+	return body;
+}
+
+async function targetsOf(context: Context): Promise<Target[]> {
+	return (await read(context, '/webhook/v1/targets')).targets as unknown as Target[];
+}
+
+async function modelOf(context: Context, job: Job): Promise<ModelField[]> {
+	const query = new URLSearchParams({ ...job.target, ...job.model } as Record<string, string>);
+	return (await read(context, `/webhook/v1/targets/${job.connector}/model?${query}`))
+		.fields as unknown as ModelField[];
+}
+
+/** The part of a submission that says where it lands and what it holds. */
+async function contentOf(context: IExecuteFunctions): Promise<IDataObject> {
+	const parameter = (name: string) => context.getNodeParameter(name, 0);
+	const text = () => ({ content_kind: 'text', after: parameter('text') as string });
+
+	if (parameter('afterAccept') !== 'publish') {
+		const change = parameter('change') as string;
+		return {
+			mode: 'review_only',
+			action_type: change,
+			...text(),
+			...(change === 'update' ? { before: parameter('currentText') as string } : {}),
+		};
+	}
+
+	const job = jobOf(parameter('job') as string);
+	const content: IDataObject = {
+		connector: job.connector,
+		target: { ...job.target, ...addressOf(parameter('address') as IDataObject), ...job.model },
+		action_type: job.action,
+	};
+	if (job.input === 'text') {
+		Object.assign(content, text());
+		if (job.action === 'update') content.before = parameter('currentText') as string;
+		return content;
+	}
+	content.content_kind = 'structured';
+	if (job.input === 'fields') {
+		const values = filledIn(parameter('fields') as IDataObject);
+		content.after = shaped(values, await modelOf(context, job));
+		return content;
+	}
+	content.after = jsonOf(parameter('content'), 'Content');
+	if (job.action === 'update')
+		content.before = jsonOf(parameter('currentContent'), 'Current Content');
+	return content;
+}
+
+function jsonOf(value: unknown, name: string): IDataObject {
+	let parsed = value;
+	if (typeof value === 'string') {
+		try {
+			parsed = JSON.parse(value);
+		} catch {
+			parsed = null;
+		}
+	}
+	if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+		throw new UserError(`${name} must be a JSON object, one name per field`);
+	}
+	return parsed as IDataObject;
 }
 
 /** Hands the text in and returns once Geckno holds it. Throws when it does not. */
@@ -46,6 +164,16 @@ async function submit(context: IExecuteFunctions): Promise<void> {
 			description:
 				'Nothing was sent. An older n8n goes on only after an accept, and drops a reject without a word.',
 		});
+	}
+	if (node.alwaysOutputData) {
+		throw new NodeOperationError(
+			node,
+			'Switch off "Always Output Data" in the settings of this step',
+			{
+				description:
+					'Nothing was sent. With it on, n8n also starts the steps after Accepted when somebody rejects.',
+			},
+		);
 	}
 	const items = context.getInputData();
 	if (items.length !== 1) {
@@ -62,20 +190,15 @@ async function submit(context: IExecuteFunctions): Promise<void> {
 		});
 	}
 
-	const change = context.getNodeParameter('change', 0) as string;
 	const options = context.getNodeParameter('options', 0, {}) as IDataObject;
 	const content: IDataObject = {
-		mode: 'review_only',
+		...(await contentOf(context)),
 		content_type: context.getNodeParameter('contentType', 0) as string,
-		content_kind: 'text',
-		action_type: change,
 		format: context.getNodeParameter('format', 0) as string,
-		after: context.getNodeParameter('text', 0) as string,
 		ai_vendor: context.getNodeParameter('aiVendor', 0) as string,
 		ai_model: context.getNodeParameter('aiModel', 0) as string,
 		submitted_by: (options.submittedBy as string) || context.getWorkflow().name || 'n8n',
 	};
-	if (change === 'update') content.before = context.getNodeParameter('currentText', 0) as string;
 	if (options.title) content.title = options.title;
 	if (options.aiNote) content.ai_note = options.aiNote;
 	if (options.briefing) content.briefing = options.briefing;
@@ -117,23 +240,56 @@ async function submit(context: IExecuteFunctions): Promise<void> {
 	}
 }
 
+const TEXT: INodeProperties = {
+	displayName: 'Text',
+	name: 'text',
+	type: 'string',
+	typeOptions: { rows: 6 },
+	required: true,
+	default: '',
+	description: 'The text a person reviews, up to 30,000 characters',
+};
+
+const CURRENT_TEXT: INodeProperties = {
+	displayName: 'Current Text',
+	name: 'currentText',
+	type: 'string',
+	typeOptions: { rows: 6 },
+	required: true,
+	default: '',
+	description: 'The text as it is now, in the same format',
+};
+
 export class Geckno implements INodeType {
 	// A visible Operation would make n8n offer this as an agent's approval tool, which it is not.
-	// eslint-disable-next-line @n8n/community-nodes/resource-operation-pattern
 	description: INodeTypeDescription = {
 		displayName: 'Geckno',
 		name: 'geckno',
 		icon: { light: 'file:../../icons/geckno.svg', dark: 'file:../../icons/geckno.dark.svg' },
 		group: ['transform'],
 		version: 1,
-		subtitle: 'Wait for a review',
+		subtitle:
+			'={{ $parameter["afterAccept"] === "publish" ? "Review, then publish" : "Wait for a review" }}',
 		description: 'Let a person accept or reject AI-made text before the workflow goes on',
 		defaults: { name: 'Geckno' },
 		// Off on purpose: as an agent's tool the run cannot pause, and the agent would read "sent" as "approved".
 		usableAsTool: undefined,
 		inputs: [NodeConnectionTypes.Main],
-		outputs: OUTPUTS.map((displayName) => ({ type: NodeConnectionTypes.Main, displayName })),
-		credentials: [{ name: 'gecknoApi', required: true }],
+		outputs: `={{ ${JSON.stringify(
+			OUTPUTS.map((displayName) => ({ type: NodeConnectionTypes.Main, displayName })),
+		)}.slice(0, $parameter["afterAccept"] === "publish" ? 4 : 3) }}`,
+		credentials: [
+			{
+				name: 'gecknoOAuth2Api',
+				required: true,
+				displayOptions: { show: { authentication: ['oAuth2'] } },
+			},
+			{
+				name: 'gecknoApi',
+				required: true,
+				displayOptions: { show: { authentication: ['apiKey'] } },
+			},
+		],
 		webhooks: [
 			{
 				name: 'default',
@@ -154,20 +310,134 @@ export class Geckno implements INodeType {
 				default: 'sendAndWait',
 			},
 			{
+				displayName: 'Authentication',
+				name: 'authentication',
+				type: 'options',
+				options: [
+					{ name: 'Connect With Geckno', value: 'oAuth2' },
+					{ name: 'Key ID and Secret', value: 'apiKey' },
+				],
+				default: 'oAuth2',
+			},
+			{
+				displayName: 'After an Accept',
+				name: 'afterAccept',
+				type: 'options',
+				required: true,
+				options: [
+					{
+						name: 'My Next Steps Take It From There',
+						value: 'nextSteps',
+						description: 'Geckno publishes nothing. The workflow goes on with the answer.',
+					},
+					{
+						name: 'Geckno Publishes It',
+						value: 'publish',
+						description:
+							'On a platform you connected in Geckno. The workflow goes on when it is done.',
+					},
+				],
+				default: 'nextSteps',
+			},
+			{
 				displayName:
-					'The workflow waits here until a person decides in Geckno. Geckno publishes nothing: what happens after an accept is up to the next steps. Your n8n must be reachable over public https.',
+					'The workflow waits here until a person decides in Geckno. Your n8n must be reachable over public https.',
 				name: 'notice',
 				type: 'notice',
 				default: '',
 			},
 			{
-				displayName: 'Text',
-				name: 'text',
-				type: 'string',
-				typeOptions: { rows: 6 },
+				displayName: 'Job Name or ID',
+				name: 'job',
+				type: 'options',
+				typeOptions: { loadOptionsMethod: 'getJobs' },
 				required: true,
 				default: '',
-				description: 'The text a person reviews, up to 30,000 characters',
+				displayOptions: { show: { afterAccept: ['publish'] } },
+				description:
+					'What Geckno does after the accept, on which connection. Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>.',
+			},
+			{
+				displayName: 'Where',
+				name: 'address',
+				type: 'resourceMapper',
+				noDataExpression: true,
+				default: { mappingMode: 'defineBelow', value: null },
+				required: true,
+				typeOptions: {
+					loadOptionsDependsOn: ['job'],
+					resourceMapper: {
+						resourceMapperMethod: 'getAddress',
+						valuesLabel: 'Where',
+						mode: 'add',
+						fieldWords: { singular: 'part', plural: 'parts' },
+						addAllFields: true,
+						supportAutoMap: false,
+						hideNoDataError: true,
+					},
+				},
+				displayOptions: { show: { afterAccept: ['publish'], job: [{ _cnd: { not: '' } }] } },
+			},
+			{
+				displayName: 'Fields',
+				name: 'fields',
+				type: 'resourceMapper',
+				noDataExpression: true,
+				default: { mappingMode: 'defineBelow', value: null },
+				required: true,
+				description:
+					'The fields of your own content. A long text may use Markdown headings, lists, bold and links.',
+				typeOptions: {
+					loadOptionsDependsOn: ['job'],
+					resourceMapper: {
+						resourceMapperMethod: 'getFields',
+						valuesLabel: 'Fields',
+						mode: 'add',
+						fieldWords: { singular: 'field', plural: 'fields' },
+						addAllFields: false,
+						supportAutoMap: false,
+					},
+				},
+				displayOptions: {
+					show: { afterAccept: ['publish'], job: [{ _cnd: { includes: '"input":"fields"' } }] },
+				},
+			},
+			{
+				displayName: 'Content',
+				name: 'content',
+				type: 'json',
+				required: true,
+				default: '{}',
+				displayOptions: {
+					show: { afterAccept: ['publish'], job: [{ _cnd: { includes: '"input":"json"' } }] },
+				},
+				description:
+					'The fields to write, by name. The names are in the guide of the platform on <a href="https://docs.geckno.com">docs.geckno.com</a>.',
+			},
+			{
+				displayName: 'Current Content',
+				name: 'currentContent',
+				type: 'json',
+				required: true,
+				default: '{}',
+				displayOptions: {
+					show: {
+						afterAccept: ['publish'],
+						job: [{ _cnd: { regex: '"action":"update","input":"json"' } }],
+					},
+				},
+				description:
+					'The same fields as they are now on the platform. Geckno publishes only if they are still like this.',
+			},
+			{
+				...TEXT,
+				displayOptions: { show: { afterAccept: ['nextSteps'] } },
+			},
+			{
+				...TEXT,
+				displayOptions: {
+					show: { afterAccept: ['publish'], job: [{ _cnd: { includes: '"input":"text"' } }] },
+				},
 			},
 			{
 				displayName: 'Format',
@@ -209,16 +479,20 @@ export class Geckno implements INodeType {
 					},
 				],
 				default: 'create',
+				displayOptions: { show: { afterAccept: ['nextSteps'] } },
 			},
 			{
-				displayName: 'Current Text',
-				name: 'currentText',
-				type: 'string',
-				typeOptions: { rows: 6 },
-				required: true,
-				default: '',
-				displayOptions: { show: { change: ['update'] } },
-				description: 'The text as it is now, in the same format',
+				...CURRENT_TEXT,
+				displayOptions: { show: { afterAccept: ['nextSteps'], change: ['update'] } },
+			},
+			{
+				...CURRENT_TEXT,
+				displayOptions: {
+					show: {
+						afterAccept: ['publish'],
+						job: [{ _cnd: { regex: '"action":"update","input":"text"' } }],
+					},
+				},
 			},
 			{
 				displayName: 'AI Vendor',
@@ -298,6 +572,24 @@ export class Geckno implements INodeType {
 		],
 	};
 
+	methods = {
+		loadOptions: {
+			async getJobs(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return jobsOf(await targetsOf(this));
+			},
+		},
+		resourceMapping: {
+			async getAddress(this: ILoadOptionsFunctions): Promise<ResourceMapperFields> {
+				const job = jobOf(this.getNodeParameter('job', '') as string);
+				return { fields: addressFields(await targetsOf(this), job) };
+			},
+			async getFields(this: ILoadOptionsFunctions): Promise<ResourceMapperFields> {
+				const job = jobOf(this.getNodeParameter('job', '') as string);
+				return { fields: contentFields(await modelOf(this, job)) };
+			},
+		},
+	};
+
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 		try {
 			await submit(this);
@@ -324,7 +616,7 @@ export class Geckno implements INodeType {
 
 		let answer: Answer;
 		try {
-			// Geckno repeats its answer to a request signed in the same second, so every read is its own.
+			// Every read is its own, as in `read` above.
 			answer = await ask(this, 'GET', `/webhook/v1/items/${itemId}?read=${randomUUID()}`);
 		} catch {
 			return stayPaused(503, 'The item could not be read, call again later');
@@ -339,7 +631,7 @@ export class Geckno implements INodeType {
 		if (output === null) return stayPaused(200, 'Still waiting');
 
 		const input = this.evaluateExpression('{{ $json }}') as unknown as IDataObject;
-		const outputs: INodeExecutionData[][] = OUTPUTS.map(() => []);
+		const outputs: INodeExecutionData[][] = OUTPUTS.slice(0, Math.max(3, output + 1)).map(() => []);
 		outputs[output].push({ json: { ...input, geckno: answer.body }, pairedItem: { item: 0 } });
 		return { webhookResponse: { message: 'Thank you' }, workflowData: outputs };
 	}

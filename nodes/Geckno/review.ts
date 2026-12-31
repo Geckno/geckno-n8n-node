@@ -1,12 +1,13 @@
 import { createHash } from 'crypto';
 import type { IDataObject } from 'n8n-workflow';
 
-/** The node's outputs, in order. */
-export const OUTPUTS = ['Accepted', 'Rejected', 'No Decision'];
+/** The node's outputs, in order. The last one is there only when Geckno publishes. */
+export const OUTPUTS = ['Accepted', 'Rejected', 'No Decision', 'Publish Failed'];
 
-// Only `completed` is a yes: Geckno sets it after the last accept a review needs.
+// `completed` ends a review-only item after its last accept, `published` one that Geckno put live.
 const OUTPUT_OF_STATE = new Map([
 	['completed', 0],
+	['published', 0],
 	['rejected', 1],
 	['expired', 2],
 	['discarded', 2],
@@ -15,7 +16,10 @@ const OUTPUT_OF_STATE = new Map([
 /** The output an item belongs on, or null while its review goes on or is about another submission. */
 export function outputOf(item: IDataObject, idempotencyKey: string): number | null {
 	if (!idempotencyKey || item.idempotency_key !== idempotencyKey) return null;
-	return OUTPUT_OF_STATE.get(String(item.state)) ?? null;
+	const ended = OUTPUT_OF_STATE.get(String(item.state));
+	if (ended !== undefined) return ended;
+	// A publish that gave up puts the item back in review, so no state of its own says so.
+	return (item.publish as IDataObject | undefined)?.status === 'failed' ? 3 : null;
 }
 
 /** The same step in the same run with the same content gives the same key, so a retry never makes a second item. */
