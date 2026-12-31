@@ -1,0 +1,14 @@
+{
+    "idempotency_key": "0f9c1e2a-7c4d-4b1e-9a3f-2d8e5f6a7b8c",
+    "connector": "sanity.document.patch",
+    "target": {"project_id":"abc123","dataset":"production","document_id":"homepage","field_path":"hero.headline"},
+    "content_type": "page",
+    "content_kind": "text",
+    "action_type": "update",
+    "format": "markdown",
+    "after": "Build faster. Ship safer.",
+    "ai_vendor": "Anthropic",
+    "ai_model": "Opus 5",
+    "submitted_by": "n8n-blog-pipeline",
+    "ai_note": "Client asked for a shorter headline."
+  }
