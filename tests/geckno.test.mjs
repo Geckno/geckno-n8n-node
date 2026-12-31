@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
@@ -135,12 +136,16 @@ function step({
 	alwaysOutputData = false,
 	token = { access_token: 'key.test-secret-never-real' },
 	model,
+	files = {},
+	reservation = { statusCode: 201, body: { status: 'reserved', upload_id: randomUUID() } },
+	busy = [],
 } = {}) {
 	const sent = [];
 	const waits = [];
 	const values = {
 		authentication: 'apiKey',
 		afterAccept: 'nextSteps',
+		kind: 'text',
 		change: 'create',
 		contentType: 'blog',
 		format: 'markdown',
@@ -168,8 +173,20 @@ function step({
 		continueOnFail: () => continueOnFail,
 		putExecutionToWait: async (until) => waits.push(until),
 		helpers: {
+			assertBinaryData: (_item, field) => {
+				if (!files[field]) throw new Error(`no file in ${field}`);
+				return files[field];
+			},
+			getBinaryDataBuffer: async (_item, field) => files[field].bytes,
 			httpRequestWithAuthentication: async (_type, options) => {
-				sent.push({ ...options, body: options.body && JSON.parse(options.body) });
+				const isFile = Buffer.isBuffer(options.body);
+				sent.push({
+					...options,
+					body: options.body && !isFile ? JSON.parse(options.body) : options.body,
+				});
+				if (busy.length > 0) return { statusCode: 429, body: { problems: [busy.shift()] } };
+				if (isFile) return { statusCode: 200, body: { status: 'stored' } };
+				if (options.url === '/webhook/v1/uploads') return reservation;
 				return options.method === 'GET' ? { statusCode: 200, body: { fields: model } } : answer;
 			},
 			httpRequest: async (options) => {
@@ -271,7 +288,7 @@ test('what Geckno did not take stops the run, and never leaves through Accepted'
 	}
 });
 
-async function call({ body = { item_id: ITEM }, answer, submission = KEY }) {
+async function call({ body = { item_id: ITEM }, answer, submission = KEY, binaryMode }) {
 	const said = {};
 	const response = {
 		status: (code) => ((said.status = code), response),
@@ -282,7 +299,9 @@ async function call({ body = { item_id: ITEM }, answer, submission = KEY }) {
 		getBodyData: () => body,
 		getQueryData: () => ({ submission }),
 		getNode: () => ({ parameters: { authentication: 'apiKey' } }),
-		evaluateExpression: () => ({ text: 'Hello' }),
+		getWorkflowSettings: () => ({ binaryMode }),
+		evaluateExpression: (expression) =>
+			expression === '{{ $json }}' ? { text: 'Hello' } : { data: { id: 'file-1' } },
 		helpers: { httpRequestWithAuthentication: async () => answer() },
 	});
 	return { said: said.status, workflowData: result.workflowData };
@@ -316,11 +335,17 @@ test('a call leaves the run paused until the signed read says the review ended',
 		[
 			{
 				json: { text: 'Hello', geckno: { state: 'rejected', idempotency_key: KEY } },
+				binary: { data: { id: 'file-1' } },
 				pairedItem: { item: 0 },
 			},
 		],
 		[],
 	]);
+
+	const combined = await call({ answer: item('completed'), binaryMode: 'combined' });
+	const [[accepted]] = combined.workflowData;
+	assert.equal(accepted.json.text, 'Hello');
+	assert.equal('binary' in accepted, false);
 });
 
 test('the Connect button signs with the secret and never sends it', async () => {
@@ -405,7 +430,23 @@ const TARGETS = [
 		content_models: [],
 	},
 	{ capability: 'a.send', name: 'A', action: 'send', content_kinds: ['structured'], target: {} },
+	{
+		capability: 'a.delete',
+		name: 'A',
+		action: 'delete',
+		content_kinds: ['structured'],
+		target: {},
+		settings: { delete_as: 'unpublish' },
+	},
+	{ capability: 'a.plan', name: 'A', action: 'schedule', content_kinds: ['text'], target: {} },
 	{ capability: 'a.image.add', name: 'A', action: 'create', content_kinds: ['image'], target: {} },
+	{
+		capability: 'facebook.post.create',
+		name: 'Page',
+		action: 'create',
+		content_kinds: ['post', 'text'],
+		target: { page_id: '7' },
+	},
 	{ capability: 'gone', name: 'A', known: false },
 ];
 const MODEL = [
@@ -423,6 +464,7 @@ const MODEL = [
 		type: 'array',
 		required: true,
 		example: [{ _type: 'block', _key: 'x', children: [] }],
+		members: ['block', 'image'],
 		allowed: null,
 	},
 	{ name: 'featured', type: 'boolean', required: false, example: true, allowed: null },
@@ -439,7 +481,7 @@ const MODEL = [
 	{ name: 'picture', type: 'image', required: false, example: null, allowed: null },
 ];
 
-test('the job list holds what makes or changes words, and says where it goes', () => {
+test('the job list holds what this step can do, and says where it goes', () => {
 	const jobs = jobsOf(TARGETS);
 	assert.deepEqual(
 		jobs.map(({ name, value, description }) => [name, JSON.parse(value).input, description]),
@@ -447,6 +489,11 @@ test('the job list holds what makes or changes words, and says where it goes', (
 			['Acme site: sanity.document.create, post', 'fields', 'publish_as: draft'],
 			['Acme site (test): sanity.document.patch', 'text', undefined],
 			['Blog: wordpress.post.update', 'json', undefined],
+			['A: a.send', 'json', undefined],
+			['A: a.delete', 'json', 'delete_as: unpublish'],
+			['A: a.image.add', 'image', undefined],
+			['Page: facebook.post.create, text', 'text', undefined],
+			['Page: facebook.post.create, text with a picture', 'post', undefined],
 		],
 	);
 	// The screen shows Current Text and Current Content by this order of names.
@@ -475,7 +522,7 @@ test("the boxes follow the customer's own fields", () => {
 			['tags', 'string', true],
 			['price', 'number', true],
 			['summary', 'string', true],
-			['picture', 'string', true],
+			['picture: Input Binary Field', 'string', true],
 		],
 	);
 	assert.deepEqual(filledIn({ value: { a: '', b: null, c: false, d: 0 } }), { c: false, d: 0 });
@@ -494,7 +541,6 @@ test('a typed text takes the shape the platform keeps', () => {
 	});
 	assert.throws(() => shaped({ price: 'five' }, MODEL), /price takes a number/);
 	assert.throws(() => shaped({ featured: 'yes' }, MODEL), /featured takes true or false/);
-	assert.throws(() => shaped({ picture: 'https://a.test/x.png' }, MODEL), /picture takes JSON/);
 
 	const blocks = blocksOf(
 		'# Head\nFirst **bold** and [here](https://a.test/x).\nSame part\n\n- one\n- two\n1. three',
@@ -578,6 +624,77 @@ test('publishing sends the job, the place and the content, and never review only
 	}
 });
 
+test('a send says what is there as before and after, and a delete only as before', async () => {
+	const jobs = jobsOf(TARGETS).map(({ value }) => value);
+	const now = { title: 'Offer 12' };
+	for (const [action, after] of [
+		['send', now],
+		['delete', undefined],
+	]) {
+		const { run, sent } = step({
+			parameters: {
+				afterAccept: 'publish',
+				job: jobs.find((job) => jobOf(job).action === action),
+				currentContent: JSON.stringify(now),
+			},
+		});
+		await run();
+		const [{ body }] = sent;
+		assert.deepEqual([body.action_type, body.before, body.after], [action, now, after]);
+	}
+});
+
+test('pictures inside the content are uploaded once each and named where they stood', async () => {
+	const files = { front: PNG, 'back.1': { ...PNG, bytes: Buffer.from('other') } };
+	const content = {
+		caption: 'Hi',
+		images: [{ upload_ref: 'front' }, { upload_ref: 'back.1' }, { upload_ref: 'front' }],
+		alt_texts: ['', null, 'x'],
+	};
+	const album = step({ files, parameters: { kind: 'json', content } });
+	await album.run();
+	assert.equal(album.sent.length, 5);
+	const { after } = album.sent.at(-1).body;
+	assert.deepEqual([after.caption, after.alt_texts], ['Hi', ['', null, 'x']]);
+	assert.deepEqual(
+		after.images.map(({ sha256 }) => sha256),
+		[PNG.bytes, Buffer.from('other'), PNG.bytes].map(hashOf),
+	);
+
+	const lost = step({ files: {}, parameters: { kind: 'json', content } });
+	await assert.rejects(lost.run(), /no file in front/);
+	assert.equal(lost.sent.length, 0);
+
+	const crowded = { images: [{ upload_ref: 'front', alt: 'Us' }] };
+	const extra = step({ files, parameters: { kind: 'json', content: crowded } });
+	await assert.rejects(extra.run(), /front has alt beside upload_ref/);
+	assert.equal(extra.sent.length, 0);
+
+	const document = step({
+		files,
+		model: MODEL,
+		parameters: {
+			afterAccept: 'publish',
+			job: jobsOf(TARGETS)[0].value,
+			address: { value: { document_id: 'post-9' } },
+			fields: { value: { picture: 'front', body: 'One\n![The back](back.1)\nTwo' } },
+		},
+	});
+	await document.run();
+	const { picture, body } = document.sent.at(-1).body.after;
+	assert.equal(picture._type, 'image');
+	assert.equal(picture.asset.sha256, hashOf(PNG.bytes));
+	assert.deepEqual(
+		body.map((block) => block._type),
+		['block', 'image', 'block'],
+	);
+	assert.deepEqual([body[1].alt, body[1]._key], ['The back', 'b1']);
+	assert.equal(body[1].asset.sha256, hashOf(Buffer.from('other')));
+	// A web address is not a file here, and a list without pictures takes none.
+	assert.equal(blocksOf('![x](https://a.test/x.png)', true)[0]._type, 'block');
+	assert.equal(blocksOf('![x](front)')[0]._type, 'block');
+});
+
 test('a publish that failed leaves through the fourth output', async () => {
 	const body = { state: 'in_review', idempotency_key: KEY, publish: { status: 'failed' } };
 	const { workflowData } = await call({ answer: () => ({ statusCode: 200, body }) });
@@ -585,4 +702,138 @@ test('a publish that failed leaves through the fourth output', async () => {
 		workflowData.map((items) => items.length),
 		[0, 0, 0, 1],
 	);
+});
+
+const PNG = { mimeType: 'image/png', bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 255]) };
+const PDF = { mimeType: 'application/pdf', bytes: Buffer.from('%PDF-1.7') };
+const hashOf = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+test('a file signs its path and its exact bytes', async () => {
+	const { authenticate } = new GecknoApi();
+	const url = `/webhook/v1/uploads/${ITEM}`;
+	const { headers, body } = await authenticate(credentials, { url, body: PNG.bytes });
+	assert.equal(body, PNG.bytes);
+	const timestamp = headers['X-Geckno-Timestamp'];
+	assert.equal(
+		headers['X-Geckno-Signature'],
+		sign(
+			credentials.keySecret,
+			Number(timestamp),
+			Buffer.concat([Buffer.from(`${url}\n`), PNG.bytes]),
+		),
+	);
+});
+
+test('a file is uploaded first and then named, and a retry keeps its key', async () => {
+	const files = { data: PNG, proof: PDF };
+	const parameters = {
+		kind: 'image',
+		change: 'update',
+		file: 'data',
+		options: { preview: 'proof' },
+	};
+	const first = step({ files, parameters });
+	await first.run();
+	const [reserve, put, , , submit] = first.sent;
+	const { request, ...declared } = reserve.body;
+	assert.match(request, /^[0-9a-f-]{36}$/);
+	assert.deepEqual(declared, {
+		media_type: 'image/png',
+		byte_size: 6,
+		sha256: hashOf(PNG.bytes),
+	});
+	assert.equal(put.method, 'PUT');
+	assert.equal(put.body, PNG.bytes);
+	assert.equal(put.headers['Content-Type'], 'image/png');
+	const { after, preview, ...rest } = submit.body;
+	assert.equal(put.url, `/webhook/v1/uploads/${after.upload_ref}`);
+	assert.deepEqual([after.sha256, preview.sha256], [hashOf(PNG.bytes), hashOf(PDF.bytes)]);
+	assert.deepEqual([rest.content_kind, rest.action_type], ['image', 'create']);
+	assert.equal('format' in rest, false);
+
+	const keyOf = async (options) => {
+		const { run, sent } = step(options);
+		await run();
+		return sent.at(-1).body.idempotency_key;
+	};
+	assert.equal(await keyOf({ files, parameters }), rest.idempotency_key);
+	const other = { ...files, data: { ...PNG, bytes: Buffer.from('other') } };
+	assert.notEqual(await keyOf({ files: other, parameters }), rest.idempotency_key);
+});
+
+test('a post is a caption with its picture, and a spreadsheet is CSV', async () => {
+	const post = step({ files: { data: PNG }, parameters: { kind: 'post', file: 'data' } });
+	await post.run();
+	const { after, content_kind } = post.sent.at(-1).body;
+	assert.equal(content_kind, 'post');
+	assert.deepEqual(Object.keys(after), ['caption', 'image']);
+	assert.deepEqual(Object.keys(after.image), ['upload_ref', 'sha256']);
+
+	const csv = step({ parameters: { kind: 'csv', text: 'a,b\n1,2' } });
+	await csv.run();
+	const { body } = csv.sent[0];
+	assert.deepEqual(
+		[body.content_kind, body.format, body.after],
+		['spreadsheet', 'csv', 'a,b\n1,2'],
+	);
+});
+
+test('fields and code go for a review too, and code keeps its every character', async () => {
+	const fields = {
+		kind: 'json',
+		change: 'update',
+		content: { a: 'b' },
+		currentContent: '{"a":"c"}',
+	};
+	const json = step({ parameters: fields });
+	await json.run();
+	const { body } = json.sent[0];
+	assert.deepEqual(
+		[body.mode, body.content_kind, body.format, body.after, body.before],
+		['review_only', 'structured', 'markdown', { a: 'b' }, { a: 'c' }],
+	);
+	const code = step({ parameters: { kind: 'code', text: '# no heading\n```' } });
+	await code.run();
+	assert.equal(code.sent[0].body.after, '````\n# no heading\n```\n````');
+});
+
+test('a file Geckno does not take, or that is not there, submits nothing', async () => {
+	const parameters = { kind: 'image', file: 'data' };
+	const problems = [{ message: 'We take pictures' }];
+	for (const [options, message] of [
+		[{}, /no file in data/],
+		[
+			{ files: { data: PDF }, reservation: { statusCode: 422, body: { problems } } },
+			/file in "data": We take pictures/,
+		],
+	]) {
+		const { run, sent, waits } = step({ ...options, parameters });
+		await assert.rejects(run(), message);
+		assert.equal(waits.length, 0);
+		assert.equal(sent.filter(({ url }) => url.endsWith('/submit')).length, 0);
+	}
+});
+
+test('a busy answer is waited out, and one without a wait or with a long one stops the step', async (t) => {
+	t.mock.method(Math, 'random', () => 0);
+	const parameters = { kind: 'image', file: 'data' };
+	const files = { data: { mimeType: 'image/png', bytes: Buffer.from('x') } };
+	const short = { message: 'over its limit', retry_after_seconds: 0.001 };
+
+	const patient = step({ parameters, files, busy: [short, short] });
+	await patient.run();
+	assert.deepEqual(
+		patient.sent.map(({ method }) => method),
+		['POST', 'POST', 'POST', 'PUT', 'POST'],
+	);
+	assert.equal(patient.waits.length, 1);
+
+	for (const seconds of [undefined, 3600]) {
+		const problem = { message: 'over its limit', retry_after_seconds: seconds };
+		const stopped = step({ parameters, files, busy: [problem] });
+		await assert.rejects(stopped.run(), /over its limit/);
+	}
+	const endless = step({ parameters, files, busy: Array(20).fill(short) });
+	await assert.rejects(endless.run(), /over its limit/);
+	assert.equal(endless.sent.length, 11);
 });
