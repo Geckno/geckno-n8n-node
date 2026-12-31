@@ -8,9 +8,9 @@ import type {
 	INodeProperties,
 } from 'n8n-workflow';
 
-/** Geckno's signature: HMAC-SHA256 over the timestamp, a full stop, and the body (or the path of a GET). */
-export function sign(secret: string, timestamp: number, message: string): string {
-	return `v1=${createHmac('sha256', secret).update(`${timestamp}.${message}`).digest('hex')}`;
+/** Geckno's signature: HMAC-SHA256 over the timestamp, a full stop, and the body, the path of a GET, or the path and the file. */
+export function sign(secret: string, timestamp: number, message: string | Buffer): string {
+	return `v1=${createHmac('sha256', secret).update(`${timestamp}.`).update(message).digest('hex')}`;
 }
 
 /** A signed request. `url` is the published path, `/webhook/v1/...`, and that is what a GET signs. */
@@ -31,7 +31,12 @@ export async function signed(
 	const served = base.endsWith('/functions/v1')
 		? path.replace(/^\/webhook\/v1/, '/webhook-v1')
 		: path;
-	const message = typeof options.body === 'string' ? options.body : path;
+	const { body } = options;
+	const message = Buffer.isBuffer(body)
+		? Buffer.concat([Buffer.from(`${path}\n`), body])
+		: typeof body === 'string'
+			? body
+			: path;
 	return {
 		...options,
 		baseURL: undefined,

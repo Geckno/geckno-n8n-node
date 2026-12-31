@@ -1,6 +1,6 @@
 # Geckno for n8n
 
-[Geckno](https://geckno.com) lets a person accept or reject what your AI wrote. This node puts that step in an n8n workflow: it sends a text to Geckno, the workflow waits, and it goes on once somebody decided.
+[Geckno](https://geckno.com) lets a person accept or reject what your AI made. This node puts that step in an n8n workflow: it sends a text, a picture or a file to Geckno, the workflow waits, and it goes on once somebody decided.
 
 **Not on npm yet.** Version 0.1.0 is for trying it out. After an accept your own next steps take over, or Geckno publishes the work itself on a platform you connected there.
 
@@ -26,7 +26,7 @@ Each output carries your own data, with the answer beside it under `geckno`:
 
 If Geckno publishes, `publish` says how that went, with a `code` when it failed.
 
-Files that came in with the item are not passed on. Read them from the earlier step.
+Files that came in with the item go along too, so a step after Accepted can use the picture somebody looked at.
 
 ## What you need
 
@@ -71,15 +71,30 @@ Leave Address as it is, unless Geckno gave you another one.
 
 **After an Accept** decides who takes over: your next steps, or Geckno.
 
-Fill in the text, what kind of content it is, and which AI wrote it. The rest is optional:
+Pick **What to Review**, fill it in, and say which AI made it:
 
-- **Change to Existing Text** also takes the current text, so the reviewer sees word by word what changed.
+| What to Review          | What you give                                           |
+| ----------------------- | ------------------------------------------------------- |
+| **Text**                | Markdown, plain text or HTML                            |
+| **Fields (JSON)**       | An object with named fields, such as a title and a body |
+| **Spreadsheet (CSV)**   | CSV text. The reviewer sees a table                     |
+| **Code**                | The code. The reviewer sees it in a code block          |
+| **Picture**             | A PNG, JPEG, WebP or GIF from an earlier step           |
+| **Office File**         | A Word, Excel or PowerPoint file from an earlier step   |
+| **Post With a Picture** | A caption, and one picture from an earlier step         |
+
+For a file, **Input Binary Field** is the name of the field that holds it. If your workflow keeps its files inside the JSON, that is a path such as `_files.data`. A file is 8 MB at most, a GIF 4 MB, and Geckno refuses a picture that says where it was taken. A file is always new: there is no comparison with an older one.
+
+The rest is optional:
+
+- **Change to What Is There** also takes the current content, so the reviewer sees word by word what changed.
+- **Preview PDF: Input Binary Field** shows the reviewer a PDF below the content, such as the page as it will look. Nothing publishes it.
 - **Time Limit** ends the review after a number of hours. No answer is never a yes: the workflow goes on at No Decision.
 - **Thread Key** ties attempts together. Send a new text with the same key after a reject, and the reviewer sees it as the next attempt at the same item.
 
 ### Let Geckno publish it
 
-Choose "Geckno Publishes It" and pick a **Job**. The list comes from the platforms you connected in Geckno, and holds the jobs that make or change words. A line like `publish_as: draft` under a job is how it is set up there.
+Choose "Geckno Publishes It" and pick a **Job**. The list comes from the platforms you connected in Geckno, and holds the jobs that make or change something. A job that takes a text or a picture is in the list once for each. A line like `publish_as: draft` under a job is how it is set up there.
 
 - **Where** asks for what the platform needs to find the place, such as the ID of a page.
 - **The content** is one text, or the fields of your own content when Geckno has read them. A field that holds rich text takes Markdown: headings, lists, bold and links. For other jobs you give the fields as JSON, with the names from the platform's guide on [docs.geckno.com](https://docs.geckno.com).
@@ -87,7 +102,7 @@ Choose "Geckno Publishes It" and pick a **Job**. The list comes from the platfor
 
 If a publish failed, the workflow has gone on at Publish Failed. Somebody can still publish the item in Geckno after that, and this workflow does not hear about it. With the code `outcome_unknown` or `worker_lost` the change may be live, so look before you send it again.
 
-Jobs that send something, delete something or take a file are not in the list yet.
+Jobs that send or delete something are not in the list yet. A post with several pictures and pictures inside a document are not either: for those, only the words can be sent.
 
 ### Examples
 
@@ -99,19 +114,20 @@ Two workflows to import, in [`examples`](examples):
 ## Good to know
 
 - **One item per run.** With more, the node stops before it sends anything. Put the step and every step after it in a workflow of its own. Call that with "Execute Sub-workflow", set to run once for each item, with "Wait for Sub-Workflow Completion" off. The steps after the review belong inside, because a workflow that waits for its sub-workflows goes on at the first answer and drops the rest.
+- **Many files at once go slower.** A Geckno key may send ten requests at once and sixty an hour, unless Geckno raised that. A text is one request, a picture or file three, and a preview two more. The step waits for room, for about ten minutes, and then stops with the reason.
 - **The answer can take about half a minute** to reach n8n after somebody decided.
 - **If Geckno cannot reach your n8n, it tries again for about seven hours.** After that nothing wakes the workflow. Look the item up in Geckno and start the workflow again.
-- **A text Geckno does not take stops the step,** with the reason in Geckno's own words. With "On Error" set to Continue, it goes on at No Decision with the reason under `error`, never at Accepted.
+- **Work Geckno does not take stops the step,** with the reason in Geckno's own words. With "On Error" set to Continue, it goes on at No Decision with the reason under `error`, never at Accepted.
 - **"Always Output Data" has to be off.** With it on, n8n starts the steps after Accepted on a reject too, so the step refuses to send.
 - **Retry On Fail is safe.** The same step in the same run never makes a second item. It does nothing while "On Error" is set to Continue: n8n then sees no error to retry.
-- **The same text twice on one thread is refused** while the first is still open or was just rejected.
+- **The same content twice on one thread is refused** while the first is still open or was just rejected.
 - **A newer attempt replaces an older one.** If another workflow sends to the same thread key, the older run keeps waiting.
 - **A disabled Geckno step lets everything through at Accepted.** That is how n8n treats every disabled step, so disconnect it instead.
 - **It is not a tool for AI agents.** An agent cannot wait for the answer, and would read "sent" as "approved".
 
 ## How it stays honest
 
-Geckno's call to n8n says only that something changed. The node then asks Geckno itself, with a request signed with your key, and goes on only when the answer is about the very text this run sent. So a forged call cannot fake an accept.
+Geckno's call to n8n says only that something changed. The node then asks Geckno itself, with a request signed with your key, and goes on only when the answer is about the very content this run sent. So a forged call cannot fake an accept.
 
 The key secret is never sent. It signs each request with HMAC-SHA256. The node has no dependencies and talks to Geckno only.
 

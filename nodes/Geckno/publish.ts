@@ -31,22 +31,33 @@ export interface ModelField {
 	allowed: Array<{ value: string; label: string | null }> | null;
 }
 
-/** What the Job list hands the step. `input` says which boxes the content is typed in. */
+/** Which boxes the content comes from. For a review only, the step itself asks. */
+export type Input = 'text' | 'fields' | 'json' | 'csv' | 'code' | 'image' | 'document' | 'post';
+
+/** What the Job list hands the step. */
 export interface Job {
 	action: 'create' | 'update';
-	input: 'text' | 'fields' | 'json';
+	input: Input;
 	connector: string;
 	/** The kind of content, as the address part that names it. Only with `fields`. */
 	model?: Record<string, string>;
 	target: IDataObject;
 }
 
-/** The jobs this step can do: one that makes or changes words. A send, a delete or a file has no place here yet. */
+/** The kinds a job can take besides fields, with the box each one comes from and how the list tells them apart. */
+const INPUTS: Array<[kind: string, input: Input, label: string]> = [
+	['text', 'text', 'text'],
+	['spreadsheet', 'csv', 'spreadsheet'],
+	['image', 'image', 'picture'],
+	['document', 'document', 'Office file'],
+	['post', 'post', 'text with a picture'],
+];
+
+/** The jobs this step can do: one that makes or changes something. A send or a delete has no place here yet. */
 export function jobsOf(targets: Target[]): INodePropertyOptions[] {
 	return targets.flatMap((entry) => {
 		const { action, target, content_kinds: kinds = [], described_by: part } = entry;
 		if (!target || (action !== 'create' && action !== 'update')) return [];
-		if (!kinds.includes('text') && !kinds.includes('structured')) return [];
 		const name = `${entry.name}${entry.environment ? ` (${entry.environment})` : ''}: ${entry.capability}`;
 		const settings = Object.entries(entry.settings ?? {}).map(([key, value]) => `${key}: ${value}`);
 		const option = (label: string, input: Job['input'], model?: Job['model']) => {
@@ -57,7 +68,13 @@ export function jobsOf(targets: Target[]): INodePropertyOptions[] {
 				description: settings.join(', ') || undefined,
 			};
 		};
-		if (kinds.includes('text')) return [option(name, 'text')];
+		const inputs = INPUTS.filter(([kind]) => kinds.includes(kind));
+		if (inputs.length > 0) {
+			return inputs.map(([, input, label]) =>
+				option(inputs.length > 1 ? `${name}, ${label}` : name, input),
+			);
+		}
+		if (!kinds.includes('structured')) return [];
 		const models = action === 'create' && part ? (entry.content_models ?? []) : [];
 		// Without a kind that Geckno has read there are no names for the boxes, so the content is JSON.
 		if (!part || models.length === 0) return [option(name, 'json')];

@@ -1,5 +1,6 @@
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import type {
+	IBinaryKeyData,
 	IDataObject,
 	IExecuteFunctions,
 	IHttpRequestMethods,
@@ -18,6 +19,7 @@ import * as n8nWorkflow from 'n8n-workflow';
 import {
 	NodeConnectionTypes,
 	NodeOperationError,
+	sleep,
 	UserError,
 	WAIT_INDEFINITELY,
 } from 'n8n-workflow';
@@ -27,6 +29,7 @@ import {
 	addressOf,
 	contentFields,
 	filledIn,
+	type Input,
 	type Job,
 	jobOf,
 	jobsOf,
@@ -37,6 +40,9 @@ import {
 import { idempotencyKeyOf, outputOf, OUTPUTS, refusalOf } from './review';
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+// A key gets room for one more request about every minute, so this is some ten minutes.
+const MAX_WAITS = 10;
 
 interface Answer {
 	statusCode: number;
@@ -49,13 +55,14 @@ async function ask(
 	context: Context,
 	method: IHttpRequestMethods,
 	url: string,
-	body?: string,
+	body?: string | Buffer,
+	contentType = 'application/json',
 ): Promise<Answer> {
 	const options: IHttpRequestOptions = {
 		method,
 		url,
 		body,
-		headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+		headers: { Accept: 'application/json', 'Content-Type': contentType },
 		returnFullResponse: true,
 		ignoreHttpStatusErrors: true,
 		timeout: 30_000,
@@ -102,42 +109,120 @@ async function modelOf(context: Context, job: Job): Promise<ModelField[]> {
 		.fields as unknown as ModelField[];
 }
 
+/** A signed write. A few files spend what a key may send at once, so a busy answer is waited out. */
+async function send(...request: Parameters<typeof ask>): Promise<Answer> {
+	for (let waits = 0; ; waits++) {
+		const answer = await ask(...request);
+		const [problem] = (answer.body?.problems ?? []) as Array<{ retry_after_seconds?: number }>;
+		const seconds = problem?.retry_after_seconds;
+		if (answer.statusCode !== 429 || !seconds || waits === MAX_WAITS) return answer;
+		// Runs that were refused together do not all come back in the same second.
+		await sleep((seconds + Math.random() * 5) * 1000);
+	}
+}
+
+/** Puts a file that came in with the item in Geckno's upload, and names it the way a submission does. */
+async function upload(context: IExecuteFunctions, field: string): Promise<IDataObject> {
+	const { mimeType } = context.helpers.assertBinaryData(0, field);
+	const file = await context.helpers.getBinaryDataBuffer(0, field);
+	const mediaType = mimeType.split(';')[0].trim().toLowerCase().replace('image/jpg', 'image/jpeg');
+	const sha256 = createHash('sha256').update(file).digest('hex');
+	// In n8n's combined mode an expression can give the file itself.
+	const named = typeof field === 'string' ? ` in "${field}"` : '';
+	const refused = ({ statusCode, body }: Answer) =>
+		new NodeOperationError(
+			context.getNode(),
+			`Geckno did not take the file${named}: ${refusalOf(statusCode, body)}`,
+		);
+
+	const reserved = await send(
+		context,
+		'POST',
+		'/webhook/v1/uploads',
+		// The same file reserved twice in one second would be one request to Geckno, as in `read`.
+		JSON.stringify({
+			media_type: mediaType,
+			byte_size: file.length,
+			sha256,
+			request: randomUUID(),
+		}),
+	);
+	const id = String(reserved.body?.upload_id ?? '');
+	if (!UUID.test(id)) throw refused(reserved);
+	const stored = await send(context, 'PUT', `/webhook/v1/uploads/${id}`, file, mediaType);
+	if (stored.body?.status !== 'stored') throw refused(stored);
+	return { upload_ref: id, sha256 };
+}
+
+const FILES: Input[] = ['image', 'document', 'post'];
+
 /** The part of a submission that says where it lands and what it holds. */
 async function contentOf(context: IExecuteFunctions): Promise<IDataObject> {
 	const parameter = (name: string) => context.getNodeParameter(name, 0);
-	const text = () => ({ content_kind: 'text', after: parameter('text') as string });
-
-	if (parameter('afterAccept') !== 'publish') {
-		const change = parameter('change') as string;
-		return {
-			mode: 'review_only',
-			action_type: change,
-			...text(),
-			...(change === 'update' ? { before: parameter('currentText') as string } : {}),
-		};
-	}
-
-	const job = jobOf(parameter('job') as string);
+	const job = parameter('afterAccept') === 'publish' ? jobOf(parameter('job') as string) : null;
+	const input = job?.input ?? (parameter('kind') as Input);
+	const action = job?.action ?? (FILES.includes(input) ? 'create' : parameter('change'));
 	const content: IDataObject = {
-		connector: job.connector,
-		target: { ...job.target, ...addressOf(parameter('address') as IDataObject), ...job.model },
-		action_type: job.action,
+		...(job
+			? {
+					connector: job.connector,
+					target: {
+						...job.target,
+						...addressOf(parameter('address') as IDataObject),
+						...job.model,
+					},
+				}
+			: { mode: 'review_only' }),
+		action_type: action as string,
 	};
-	if (job.input === 'text') {
-		Object.assign(content, text());
-		if (job.action === 'update') content.before = parameter('currentText') as string;
-		return content;
+	const words = (kind: string, format: string, written = (text: string) => text) => ({
+		content_kind: kind,
+		format,
+		after: written(parameter('text') as string),
+		...(action === 'update' ? { before: written(parameter('currentText') as string) } : {}),
+	});
+
+	switch (input) {
+		case 'text':
+			return { ...content, ...words('text', parameter('format') as string) };
+		case 'csv':
+			return { ...content, ...words('spreadsheet', 'csv') };
+		case 'code':
+			// Geckno draws what it gets as Markdown, so without a fence a reviewer would not see every character.
+			return { ...content, ...words('code', 'markdown', fenced) };
+		case 'image':
+		case 'document':
+			return {
+				...content,
+				content_kind: input,
+				after: await upload(context, parameter('file') as string),
+			};
+		case 'post':
+			return {
+				...content,
+				content_kind: 'post',
+				after: {
+					caption: parameter('text') as string,
+					image: await upload(context, parameter('file') as string),
+				},
+			};
 	}
-	content.content_kind = 'structured';
-	if (job.input === 'fields') {
+
+	Object.assign(content, { content_kind: 'structured', format: parameter('format') });
+	if (job && input === 'fields') {
 		const values = filledIn(parameter('fields') as IDataObject);
 		content.after = shaped(values, await modelOf(context, job));
 		return content;
 	}
 	content.after = jsonOf(parameter('content'), 'Content');
-	if (job.action === 'update')
-		content.before = jsonOf(parameter('currentContent'), 'Current Content');
+	if (action === 'update') content.before = jsonOf(parameter('currentContent'), 'Current Content');
 	return content;
+}
+
+function fenced(code: string): string {
+	const longest = Math.max(2, ...(code.match(/`+/g) ?? []).map((run) => run.length));
+	const fence = '`'.repeat(longest + 1);
+	return `${fence}\n${code}\n${fence}`;
 }
 
 function jsonOf(value: unknown, name: string): IDataObject {
@@ -155,7 +240,7 @@ function jsonOf(value: unknown, name: string): IDataObject {
 	return parsed as IDataObject;
 }
 
-/** Hands the text in and returns once Geckno holds it. Throws when it does not. */
+/** Hands the work in and returns once Geckno holds it. Throws when it does not. */
 async function submit(context: IExecuteFunctions): Promise<void> {
 	const node = context.getNode();
 	// n8n 2.39.0 is the first to pass on every output of a woken step, and the first with this export.
@@ -191,10 +276,13 @@ async function submit(context: IExecuteFunctions): Promise<void> {
 	}
 
 	const options = context.getNodeParameter('options', 0, {}) as IDataObject;
+	const hours = Number(options.timeLimit ?? 0);
+	if (!Number.isFinite(hours) || hours < 0) {
+		throw new NodeOperationError(node, 'The time limit must be a number of hours, 0 or more');
+	}
 	const content: IDataObject = {
 		...(await contentOf(context)),
 		content_type: context.getNodeParameter('contentType', 0) as string,
-		format: context.getNodeParameter('format', 0) as string,
 		ai_vendor: context.getNodeParameter('aiVendor', 0) as string,
 		ai_model: context.getNodeParameter('aiModel', 0) as string,
 		submitted_by: (options.submittedBy as string) || context.getWorkflow().name || 'n8n',
@@ -203,17 +291,17 @@ async function submit(context: IExecuteFunctions): Promise<void> {
 	if (options.aiNote) content.ai_note = options.aiNote;
 	if (options.briefing) content.briefing = options.briefing;
 	if (options.threadKey) content.thread_key = options.threadKey;
+	if (options.preview) content.preview = await upload(context, options.preview as string);
 
 	// The address names this n8n, this run and this step. The run index tells the rounds of a loop apart.
 	const round = String(context.evaluateExpression('{{ $runIndex }}', 0));
-	const key = idempotencyKeyOf(address, round, JSON.stringify(content));
+	// A retry uploads the file again under another reference. Its hash stays, so the key does too.
+	const same = JSON.stringify(content, (name, value) =>
+		name === 'upload_ref' ? undefined : value,
+	);
+	const key = idempotencyKeyOf(address, round, same);
 
-	const hours = Number(options.timeLimit ?? 0);
-	if (!Number.isFinite(hours) || hours < 0) {
-		throw new NodeOperationError(node, 'The time limit must be a number of hours, 0 or more');
-	}
-
-	const answer = await ask(
+	const answer = await send(
 		context,
 		'POST',
 		'/webhook/v1/submit',
@@ -227,15 +315,15 @@ async function submit(context: IExecuteFunctions): Promise<void> {
 
 	const status = answer.body?.status;
 	if (status === 'duplicate') {
-		throw new NodeOperationError(node, 'Geckno already has this exact text on this thread', {
+		throw new NodeOperationError(node, 'Geckno already has this exact content on this thread', {
 			description:
-				'It still waits for an answer, or it was just rejected. Only the step that sent it first hears the answer. Send another text or use another thread key.',
+				'It still waits for an answer, or it was just rejected. Only the step that sent it first hears the answer. Send something else or use another thread key.',
 		});
 	}
 	if (answer.statusCode !== 200 || (status !== 'accepted' && status !== 'queued')) {
 		throw new NodeOperationError(
 			node,
-			`Geckno did not take this text: ${refusalOf(answer.statusCode, answer.body)}`,
+			`Geckno did not take this: ${refusalOf(answer.statusCode, answer.body)}`,
 		);
 	}
 }
@@ -250,15 +338,74 @@ const TEXT: INodeProperties = {
 	description: 'The text a person reviews, up to 30,000 characters',
 };
 
+const CSV: INodeProperties = {
+	...TEXT,
+	displayName: 'CSV',
+	description: 'The rows as comma separated text, column names first, up to 30,000 characters',
+};
+
+const CAPTION: INodeProperties = {
+	...TEXT,
+	displayName: 'Caption',
+	description: 'The words of the post, as plain text',
+};
+
+const CONTENT: INodeProperties = {
+	displayName: 'Content',
+	name: 'content',
+	type: 'json',
+	required: true,
+	default: '{}',
+};
+
+const CURRENT_CONTENT: INodeProperties = {
+	...CONTENT,
+	displayName: 'Current Content',
+	name: 'currentContent',
+};
+
+const FILE: INodeProperties = {
+	displayName: 'Input Binary Field',
+	name: 'file',
+	type: 'string',
+	required: true,
+	default: 'data',
+	hint: 'The name of the field that holds the file',
+	description:
+		'A PNG, JPEG, WebP or GIF, or a Word, Excel or PowerPoint file, up to 8 MB (a GIF up to 4 MB)',
+};
+
 const CURRENT_TEXT: INodeProperties = {
+	...TEXT,
 	displayName: 'Current Text',
 	name: 'currentText',
-	type: 'string',
-	typeOptions: { rows: 6 },
-	required: true,
-	default: '',
-	description: 'The text as it is now, in the same format',
+	description: 'The same content as it is now, written the same way',
 };
+
+const FORMAT: INodeProperties = {
+	displayName: 'Format',
+	name: 'format',
+	type: 'options',
+	required: true,
+	options: [
+		{ name: 'HTML', value: 'html' },
+		{ name: 'Markdown or Plain Text', value: 'markdown' },
+	],
+	default: 'markdown',
+};
+
+/** Shown when the step only asks for a review of one of these kinds. */
+const reviewing = (kind: Input[], change?: string): INodeProperties['displayOptions'] => ({
+	show: { afterAccept: ['nextSteps'], kind, ...(change ? { change: [change] } : {}) },
+});
+
+/** Shown when Geckno publishes, and the picked job takes its content this way. */
+const publishing = (input: string, action = '\\w+'): INodeProperties['displayOptions'] => ({
+	show: {
+		afterAccept: ['publish'],
+		job: [{ _cnd: { regex: `"action":"${action}","input":"(${input})"` } }],
+	},
+});
 
 export class Geckno implements INodeType {
 	// A visible Operation would make n8n offer this as an agent's approval tool, which it is not.
@@ -270,7 +417,7 @@ export class Geckno implements INodeType {
 		version: 1,
 		subtitle:
 			'={{ $parameter["afterAccept"] === "publish" ? "Review, then publish" : "Wait for a review" }}',
-		description: 'Let a person accept or reject AI-made text before the workflow goes on',
+		description: 'Let a person accept or reject AI-made work before the workflow goes on',
 		defaults: { name: 'Geckno' },
 		// Off on purpose: as an agent's tool the run cannot pause, and the agent would read "sent" as "approved".
 		usableAsTool: undefined,
@@ -347,6 +494,23 @@ export class Geckno implements INodeType {
 				default: '',
 			},
 			{
+				displayName: 'What to Review',
+				name: 'kind',
+				type: 'options',
+				required: true,
+				options: [
+					{ name: 'Code', value: 'code' },
+					{ name: 'Fields (JSON)', value: 'json' },
+					{ name: 'Office File', value: 'document', description: 'Word, Excel or PowerPoint' },
+					{ name: 'Picture', value: 'image' },
+					{ name: 'Post With a Picture', value: 'post' },
+					{ name: 'Spreadsheet (CSV)', value: 'csv' },
+					{ name: 'Text', value: 'text' },
+				],
+				default: 'text',
+				displayOptions: { show: { afterAccept: ['nextSteps'] } },
+			},
+			{
 				displayName: 'Job Name or ID',
 				name: 'job',
 				type: 'options',
@@ -398,58 +562,35 @@ export class Geckno implements INodeType {
 						supportAutoMap: false,
 					},
 				},
-				displayOptions: {
-					show: { afterAccept: ['publish'], job: [{ _cnd: { includes: '"input":"fields"' } }] },
-				},
+				displayOptions: publishing('fields'),
 			},
 			{
-				displayName: 'Content',
-				name: 'content',
-				type: 'json',
-				required: true,
-				default: '{}',
-				displayOptions: {
-					show: { afterAccept: ['publish'], job: [{ _cnd: { includes: '"input":"json"' } }] },
-				},
+				...CONTENT,
+				displayOptions: publishing('json'),
 				description:
 					'The fields to write, by name. The names are in the guide of the platform on <a href="https://docs.geckno.com">docs.geckno.com</a>.',
 			},
 			{
-				displayName: 'Current Content',
-				name: 'currentContent',
-				type: 'json',
-				required: true,
-				default: '{}',
-				displayOptions: {
-					show: {
-						afterAccept: ['publish'],
-						job: [{ _cnd: { regex: '"action":"update","input":"json"' } }],
-					},
-				},
+				...CURRENT_CONTENT,
+				displayOptions: publishing('json', 'update'),
 				description:
 					'The same fields as they are now on the platform. Geckno publishes only if they are still like this.',
 			},
 			{
-				...TEXT,
-				displayOptions: { show: { afterAccept: ['nextSteps'] } },
+				...CONTENT,
+				displayOptions: reviewing(['json']),
+				description: 'The fields a person reviews, one name per field',
 			},
-			{
-				...TEXT,
-				displayOptions: {
-					show: { afterAccept: ['publish'], job: [{ _cnd: { includes: '"input":"text"' } }] },
-				},
-			},
-			{
-				displayName: 'Format',
-				name: 'format',
-				type: 'options',
-				required: true,
-				options: [
-					{ name: 'HTML', value: 'html' },
-					{ name: 'Markdown or Plain Text', value: 'markdown' },
-				],
-				default: 'markdown',
-			},
+			{ ...TEXT, displayOptions: reviewing(['text', 'code']) },
+			{ ...TEXT, displayOptions: publishing('text') },
+			{ ...CSV, displayOptions: reviewing(['csv']) },
+			{ ...CSV, displayOptions: publishing('csv') },
+			{ ...CAPTION, displayOptions: reviewing(['post']) },
+			{ ...CAPTION, displayOptions: publishing('post') },
+			{ ...FILE, displayOptions: reviewing(FILES) },
+			{ ...FILE, displayOptions: publishing(FILES.join('|')) },
+			{ ...FORMAT, displayOptions: reviewing(['text', 'json']) },
+			{ ...FORMAT, displayOptions: publishing('text|fields|json') },
 			{
 				displayName: 'Content Type',
 				name: 'contentType',
@@ -471,28 +612,22 @@ export class Geckno implements INodeType {
 				type: 'options',
 				required: true,
 				options: [
-					{ name: 'New Text', value: 'create' },
+					{ name: 'Something New', value: 'create' },
 					{
-						name: 'Change to Existing Text',
+						name: 'Change to What Is There',
 						value: 'update',
 						description: 'The reviewer sees what changed, word by word',
 					},
 				],
 				default: 'create',
-				displayOptions: { show: { afterAccept: ['nextSteps'] } },
+				displayOptions: reviewing(['text', 'code', 'csv', 'json']),
 			},
+			{ ...CURRENT_TEXT, displayOptions: reviewing(['text', 'code', 'csv'], 'update') },
+			{ ...CURRENT_TEXT, displayOptions: publishing('text|csv', 'update') },
 			{
-				...CURRENT_TEXT,
-				displayOptions: { show: { afterAccept: ['nextSteps'], change: ['update'] } },
-			},
-			{
-				...CURRENT_TEXT,
-				displayOptions: {
-					show: {
-						afterAccept: ['publish'],
-						job: [{ _cnd: { regex: '"action":"update","input":"text"' } }],
-					},
-				},
+				...CURRENT_CONTENT,
+				displayOptions: reviewing(['json'], 'update'),
+				description: 'The same fields as they are now',
 			},
 			{
 				displayName: 'AI Vendor',
@@ -501,7 +636,7 @@ export class Geckno implements INodeType {
 				required: true,
 				default: '',
 				placeholder: 'e.g. Anthropic',
-				description: 'The company behind the AI that wrote the text. Geckno keeps it in the log.',
+				description: 'The company behind the AI that made it. Geckno keeps it in the log.',
 			},
 			{
 				displayName: 'AI Model',
@@ -532,7 +667,15 @@ export class Geckno implements INodeType {
 						type: 'string',
 						typeOptions: { rows: 3 },
 						default: '',
-						description: 'Why the AI wrote it this way. The reviewer sees it below the text.',
+						description: 'Why the AI wrote it this way. The reviewer sees it with the change.',
+					},
+					{
+						displayName: 'Preview PDF: Input Binary Field',
+						name: 'preview',
+						type: 'string',
+						default: 'data',
+						description:
+							'The field that holds a PDF of how it will look. The reviewer sees it below the change, and nobody publishes it.',
 					},
 					{
 						displayName: 'Submitted By',
@@ -549,7 +692,7 @@ export class Geckno implements INodeType {
 						default: '',
 						placeholder: 'e.g. summer-sale-post',
 						description:
-							'Use the same key again and the new text is the next attempt at the same item. Needed when the AI rewrites after a reject.',
+							'Use the same key again and the new version is the next attempt at the same item. Needed when the AI rewrites after a reject.',
 					},
 					{
 						displayName: 'Time Limit (Hours)',
@@ -630,9 +773,18 @@ export class Geckno implements INodeType {
 		const output = outputOf(answer.body, String(submission ?? ''));
 		if (output === null) return stayPaused(200, 'Still waiting');
 
-		const input = this.evaluateExpression('{{ $json }}') as unknown as IDataObject;
+		const json = this.evaluateExpression('{{ $json }}') as unknown as IDataObject;
+		// A workflow in n8n's combined mode keeps its files inside the JSON.
+		const binary =
+			this.getWorkflowSettings().binaryMode === 'combined'
+				? undefined
+				: (this.evaluateExpression('{{ $input.item.binary }}') as unknown as IBinaryKeyData);
 		const outputs: INodeExecutionData[][] = OUTPUTS.slice(0, Math.max(3, output + 1)).map(() => []);
-		outputs[output].push({ json: { ...input, geckno: answer.body }, pairedItem: { item: 0 } });
+		outputs[output].push({
+			json: { ...json, geckno: answer.body },
+			...(binary && { binary }),
+			pairedItem: { item: 0 },
+		});
 		return { webhookResponse: { message: 'Thank you' }, workflowData: outputs };
 	}
 }
