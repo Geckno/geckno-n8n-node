@@ -115,7 +115,9 @@ async function send(...request: Parameters<typeof ask>): Promise<Answer> {
 		const answer = await ask(...request);
 		const [problem] = (answer.body?.problems ?? []) as Array<{ retry_after_seconds?: number }>;
 		const seconds = problem?.retry_after_seconds;
-		if (answer.statusCode !== 429 || !seconds || waits === MAX_WAITS) return answer;
+		// A longer wait is a key that is switched off, and waiting changes nothing about that.
+		if (answer.statusCode !== 429 || !seconds || seconds > 120 || waits === MAX_WAITS)
+			return answer;
 		// Runs that were refused together do not all come back in the same second.
 		await sleep((seconds + Math.random() * 5) * 1000);
 	}

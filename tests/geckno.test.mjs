@@ -732,7 +732,7 @@ test('a file Geckno does not take, or that is not there, submits nothing', async
 	}
 });
 
-test('a busy answer is waited out, and one without a wait stops the step', async (t) => {
+test('a busy answer is waited out, and one without a wait or with a long one stops the step', async (t) => {
 	t.mock.method(Math, 'random', () => 0);
 	const parameters = { kind: 'image', file: 'data' };
 	const files = { data: { mimeType: 'image/png', bytes: Buffer.from('x') } };
@@ -746,8 +746,11 @@ test('a busy answer is waited out, and one without a wait stops the step', async
 	);
 	assert.equal(patient.waits.length, 1);
 
-	const stopped = step({ parameters, files, busy: [{ message: 'over its limit' }] });
-	await assert.rejects(stopped.run(), /over its limit/);
+	for (const seconds of [undefined, 3600]) {
+		const problem = { message: 'over its limit', retry_after_seconds: seconds };
+		const stopped = step({ parameters, files, busy: [problem] });
+		await assert.rejects(stopped.run(), /over its limit/);
+	}
 	const endless = step({ parameters, files, busy: Array(20).fill(short) });
 	await assert.rejects(endless.run(), /over its limit/);
 	assert.equal(endless.sent.length, 11);
