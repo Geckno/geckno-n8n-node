@@ -665,6 +665,11 @@ test('pictures inside the content are uploaded once each and named where they st
 	await assert.rejects(lost.run(), /no file in front/);
 	assert.equal(lost.sent.length, 0);
 
+	const crowded = { images: [{ upload_ref: 'front', alt: 'Us' }] };
+	const extra = step({ files, parameters: { kind: 'json', content: crowded } });
+	await assert.rejects(extra.run(), /front has alt beside upload_ref/);
+	assert.equal(extra.sent.length, 0);
+
 	const document = step({
 		files,
 		model: MODEL,

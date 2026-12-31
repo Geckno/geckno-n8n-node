@@ -168,8 +168,15 @@ async function withPictures<Content>(
 		for (const entry of value) list.push(await withPictures(context, entry, uploaded));
 		return list as Content;
 	}
-	const { upload_ref: field } = value as IDataObject;
+	const { upload_ref: field, ...rest } = value as IDataObject;
 	if (typeof field === 'string') {
+		const extra = Object.keys(rest).find((name) => name !== 'sha256');
+		if (extra) {
+			throw new UserError(`The picture ${field} has ${extra} beside upload_ref`, {
+				description:
+					'An upload_ref stands alone in its object. Put the rest one level up, or in the field the platform has for it.',
+			});
+		}
 		const picture = uploaded.get(field) ?? (await upload(context, field));
 		uploaded.set(field, picture);
 		return picture as Content;
